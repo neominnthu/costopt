@@ -198,6 +198,7 @@ body::before {
   transition: all var(--transition-fast);
   font-size: 0.875rem;
   font-weight: 500;
+  -webkit-user-select: none;
   user-select: none;
   border: 1px solid transparent;
 }
@@ -268,8 +269,8 @@ body::before {
   border: 1px solid var(--border-primary);
   border-radius: var(--border-radius-lg);
   padding: var(--space-lg);
-  backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
   transition: all var(--transition-normal);
 }
 
@@ -334,6 +335,7 @@ body::before {
   border: 1px solid var(--border-primary);
   border-radius: var(--border-radius-lg);
   padding: var(--space-lg);
+  -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
   position: relative;
   overflow: hidden;
@@ -402,6 +404,7 @@ body::before {
   border: 1px solid var(--border-primary);
   border-radius: var(--border-radius-lg);
   padding: var(--space-lg);
+  -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
 }
 
