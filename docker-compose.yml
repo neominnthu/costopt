@@ -1,6 +1,30 @@
 version: '3.8'
 
 services:
+  nexusbroker:
+    build: .
+    container_name: nexusbroker-core
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=3000
+      - REDIS_URL=redis://redis:6379
+      - ADMIN_API_KEY=nb-admin-super-secret-key
+      # Add your API Keys here:
+      # - OPENAI_API_KEY=your-key
+      # - ANTHROPIC_API_KEY=your-key
+      # - GOOGLE_API_KEY=your-key
+      # - GROQ_API_KEY=your-key
+      # - MISTRAL_API_KEY=your-key
+    volumes:
+      - nexus_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     container_name: nexusbroker-redis
@@ -14,6 +38,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
 volumes:
+  nexus_data:
   redis_data:
