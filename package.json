@@ -1,0 +1,18 @@
+{
+  "name": "nexusbroker",
+  "version": "1.0.0",
+  "description": "Enterprise AI API Broker — Intelligent routing, caching, and cost optimization for LLM workloads",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"npm run dev:server\" \"npm run dev:dashboard\"",
+    "dev:server": "cd server && node --watch src/index.js",
+    "dev:dashboard": "cd dashboard && npx vite --port 3001",
+    "build:dashboard": "cd dashboard && npx vite build",
+    "start": "cd server && node src/index.js",
+    "setup": "npm install && cd server && npm install && cd ../dashboard && npm install"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
