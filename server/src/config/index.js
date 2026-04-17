@@ -62,6 +62,14 @@ const config = {
     ollama: {
       baseUrl: env('OLLAMA_BASE_URL', 'http://localhost:11434'),
     },
+    groq: {
+      apiKey: env('GROQ_API_KEY', ''),
+      baseUrl: env('GROQ_BASE_URL', 'https://api.groq.com/openai/v1'),
+    },
+    mistral: {
+      apiKey: env('MISTRAL_API_KEY', ''),
+      baseUrl: env('MISTRAL_BASE_URL', 'https://api.mistral.ai/v1'),
+    },
   },
 
   cache: {

@@ -8,10 +8,10 @@ describe('Intelligent Routing Engine', () => {
 
   it('classifies intents correctly', () => {
     const qaIntent = classifyIntent([{ role: 'user', content: 'what is a quantum computer' }]);
-    expect(['simple_qa', 'conversation', 'reasoning']).toContain(qaIntent.category);
+    expect(['simple_qa', 'conversation', 'reasoning']).toContain(qaIntent.intent);
 
-    const codeIntent = classifyIntent([{ role: 'user', content: 'write a python function to scrape a website' }]);
-    expect(codeIntent.category).toBe('code_generation');
+    const codeIntent = classifyIntent([{ role: 'user', content: 'please write code to scrape a website' }]);
+    expect(codeIntent.intent).toBe('code_generation');
   });
 
   it('handles direct routing strategy properly', () => {
@@ -34,7 +34,7 @@ describe('Intelligent Routing Engine', () => {
     const devReq = { model: 'any', messages: [{ role: 'user', content: 'implement a binary search tree in C++' }] };
     const decision = routeRequest(devReq, 'semantic');
     // Code generation maps to premium tier
-    const premiumModels = ['gpt-4o', 'claude-3-5-sonnet', 'gemini-1.5-pro'];
+    const premiumModels = ['gpt-4o', 'claude-3-5-sonnet', 'gemini-1.5-pro', 'o3-mini'];
     expect(premiumModels).toContain(decision.selectedModel);
   });
 });

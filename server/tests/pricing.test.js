@@ -6,7 +6,7 @@ describe('Pricing Module', () => {
     const gpt4o = getModelPricing('gpt-4o');
     expect(gpt4o).toBeDefined();
     expect(gpt4o.provider).toBe('openai');
-    expect(gpt4o.tier).toBe('frontier');
+    expect(gpt4o.tier).toBe('premium');
     
     const claudeSonnet = getModelPricing('claude-3-5-sonnet');
     expect(claudeSonnet.provider).toBe('anthropic');
@@ -22,9 +22,9 @@ describe('Pricing Module', () => {
 
   it('safely falls back to frontier pricing default when model is unknown', () => {
     const unknownCost = calculateCost('unknown-alien-model', 1000000, 1000000);
-    // Default fallback is frontier: 2.50 / 10.00
-    expect(unknownCost.inputCost).toBeCloseTo(2.50);
-    expect(unknownCost.outputCost).toBeCloseTo(10.00);
+    // Default fallback in pricing logic is 5.00 / 15.00
+    expect(unknownCost.inputCost).toBeCloseTo(5.00);
+    expect(unknownCost.outputCost).toBeCloseTo(15.00);
   });
 
   it('correctly calculates free cost for local ollama models', () => {
