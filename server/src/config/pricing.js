@@ -31,6 +31,15 @@ const MODEL_PRICING = {
   'gemini-1.5-pro': { provider: 'google', inputPer1M: 1.25, outputPer1M: 5.00, tier: 'premium', contextWindow: 2097152 },
   'gemini-1.5-flash': { provider: 'google', inputPer1M: 0.075, outputPer1M: 0.30, tier: 'economy', contextWindow: 1048576 },
 
+  // ─── Groq (LPU) ───
+  'llama3-8b-8192': { provider: 'groq', inputPer1M: 0.05, outputPer1M: 0.05, tier: 'economy', contextWindow: 8192 },
+  'llama3-70b-8192': { provider: 'groq', inputPer1M: 0.59, outputPer1M: 0.79, tier: 'premium', contextWindow: 8192 },
+  'mixtral-8x7b-32768': { provider: 'groq', inputPer1M: 0.24, outputPer1M: 0.24, tier: 'economy', contextWindow: 32768 },
+
+  // ─── Mistral ───
+  'mistral-large-latest': { provider: 'mistral', inputPer1M: 2.00, outputPer1M: 6.00, tier: 'premium', contextWindow: 131000 },
+  'mistral-small-latest': { provider: 'mistral', inputPer1M: 0.20, outputPer1M: 0.60, tier: 'economy', contextWindow: 32000 },
+
   // ─── Ollama (Local / Free) ───
   'llama3': { provider: 'ollama', inputPer1M: 0.00, outputPer1M: 0.00, tier: 'local', contextWindow: 8192 },
   'llama3.1': { provider: 'ollama', inputPer1M: 0.00, outputPer1M: 0.00, tier: 'local', contextWindow: 131072 },

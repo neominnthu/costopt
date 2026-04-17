@@ -7,6 +7,8 @@ import * as openaiAdapter from './openai.js';
 import * as anthropicAdapter from './anthropic.js';
 import * as googleAdapter from './google.js';
 import * as ollamaAdapter from './ollama.js';
+import * as groqAdapter from './groq.js';
+import * as mistralAdapter from './mistral.js';
 import { getModelPricing } from '../config/pricing.js';
 import config from '../config/index.js';
 
@@ -15,6 +17,8 @@ const adapters = {
   anthropic: anthropicAdapter,
   google: googleAdapter,
   ollama: ollamaAdapter,
+  groq: groqAdapter,
+  mistral: mistralAdapter,
 };
 
 // Track provider health in-memory for fast failover decisions
@@ -23,6 +27,8 @@ const providerStatus = {
   anthropic: { healthy: true, consecutiveErrors: 0, lastError: null, lastCheck: null },
   google: { healthy: true, consecutiveErrors: 0, lastError: null, lastCheck: null },
   ollama: { healthy: true, consecutiveErrors: 0, lastError: null, lastCheck: null },
+  groq: { healthy: true, consecutiveErrors: 0, lastError: null, lastCheck: null },
+  mistral: { healthy: true, consecutiveErrors: 0, lastError: null, lastCheck: null },
 };
 
 /**
@@ -37,6 +43,8 @@ export function getProviderForModel(modelId) {
     if (modelId.startsWith('gpt-') || modelId.startsWith('o1') || modelId.startsWith('o3')) return 'openai';
     if (modelId.startsWith('claude')) return 'anthropic';
     if (modelId.startsWith('gemini')) return 'google';
+    if (modelId.startsWith('mixtral') || modelId.includes('groq')) return 'groq';
+    if (modelId.startsWith('mistral')) return 'mistral';
     // Default to ollama for unknown models (likely local)
     return 'ollama';
   }
@@ -61,6 +69,8 @@ export function isProviderConfigured(providerName) {
     case 'openai': return !!config.providers.openai.apiKey;
     case 'anthropic': return !!config.providers.anthropic.apiKey;
     case 'google': return !!config.providers.google.apiKey;
+    case 'groq': return !!config.providers.groq.apiKey;
+    case 'mistral': return !!config.providers.mistral.apiKey;
     case 'ollama': return true; // always available if running
     default: return false;
   }
