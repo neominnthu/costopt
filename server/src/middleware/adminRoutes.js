@@ -5,6 +5,7 @@
 import {
   createApiKey, getAllApiKeys, revokeApiKey,
   getUsageStats, getRecentRequests, getProviderHealth,
+  getAllProviderConfigs, saveProviderConfig
 } from '../core/database.js';
 import { runHealthChecks, listAvailableProviders } from '../providers/registry.js';
 import { getCacheStatistics, invalidateCache } from '../cache/manager.js';
@@ -107,6 +108,22 @@ export function registerAdminRoutes(app) {
 
     const results = await runHealthChecks();
     return { results };
+  });
+
+  app.get('/admin/providers/config', async (request, reply) => {
+    const authErr = requireAdmin(request, reply);
+    if (authErr) return authErr;
+    return { configs: getAllProviderConfigs() };
+  });
+
+  app.post('/admin/providers/config/:provider', async (request, reply) => {
+    const authErr = requireAdmin(request, reply);
+    if (authErr) return authErr;
+    
+    const { apiKey, baseUrl, enabled } = request.body || {};
+    const success = saveProviderConfig(request.params.provider, apiKey, baseUrl, enabled !== undefined ? enabled : 1);
+    
+    return { success, message: 'Provider configuration updated. In-memory hot swap applied.' };
   });
 
   // ─── Cache Management ───

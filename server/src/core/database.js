@@ -2,6 +2,7 @@
  * NexusBroker — Database Layer (sql.js — Pure JS SQLite)
  * Schema initialization and query helpers for persistent state management.
  */
+import config from '../config/index.js';
 import initSqlJs from 'sql.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -248,6 +249,16 @@ export async function initDatabase() {
   `);
 
   db.run(`
+    CREATE TABLE IF NOT EXISTS provider_config (
+      provider TEXT PRIMARY KEY,
+      api_key TEXT,
+      base_url TEXT,
+      enabled INTEGER DEFAULT 1,
+      updated_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
+  db.run(`
     CREATE TABLE IF NOT EXISTS routing_rules (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -290,11 +301,21 @@ export async function initDatabase() {
   }
 
   // Initialize provider health entries
-  const providers = ['openai', 'anthropic', 'google', 'ollama'];
+  const providers = ['openai', 'anthropic', 'google', 'ollama', 'groq', 'mistral'];
   for (const p of providers) {
     const existing = get('SELECT provider FROM provider_health WHERE provider = ?', [p]);
     if (!existing) {
       run("INSERT INTO provider_health (provider, status, last_check, updated_at) VALUES (?, 'unknown', datetime('now'), datetime('now'))", [p]);
+    }
+  }
+
+  // Load provider configs back into memory config
+  const configs = all('SELECT * FROM provider_config');
+  for (const c of configs) {
+    if (config.providers[c.provider]) {
+      if (c.api_key) config.providers[c.provider].apiKey = c.api_key;
+      if (c.base_url) config.providers[c.provider].baseUrl = c.base_url;
+      config.providers[c.provider].enabled = c.enabled === 1;
     }
   }
 
@@ -445,6 +466,31 @@ export function getProviderHealth() {
   return all('SELECT * FROM provider_health ORDER BY provider');
 }
 
+// ─── Provider Config Operations ───
+
+export function getProviderConfig(provider) {
+  return get('SELECT * FROM provider_config WHERE provider = ?', [provider]);
+}
+
+export function getAllProviderConfigs() {
+  return all('SELECT * FROM provider_config');
+}
+
+export function saveProviderConfig(provider, apiKey, baseUrl, enabled = 1) {
+  run(`
+    INSERT OR REPLACE INTO provider_config (provider, api_key, base_url, enabled, updated_at)
+    VALUES (?, ?, ?, ?, datetime('now'))
+  `, [provider, apiKey, baseUrl, enabled]);
+
+  // Hot swap in memory config
+  if (!config.providers[provider]) config.providers[provider] = {};
+  if (apiKey !== undefined) config.providers[provider].apiKey = apiKey;
+  if (baseUrl !== undefined) config.providers[provider].baseUrl = baseUrl;
+  config.providers[provider].enabled = enabled === 1;
+
+  return true;
+}
+
 export function getRecentRequests(limit = 50) {
   return all(`
     SELECT id, api_key_id, timestamp, model, provider, routing_strategy,
@@ -499,6 +545,9 @@ export default {
   getUsageStats,
   getBudgetStatus,
   getProviderHealth,
+  getProviderConfig,
+  getAllProviderConfigs,
+  saveProviderConfig,
   getRecentRequests,
   getCacheEntry,
   setCacheEntry,

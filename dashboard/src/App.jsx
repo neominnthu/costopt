@@ -535,6 +535,22 @@ function RequestLogPage({ requests }) {
 // ══════════════════════════════════════════════════════════════
 function ProvidersPage({ providers }) {
   const [checking, setChecking] = useState(false);
+  const [configs, setConfigs] = useState([]);
+  const [editing, setEditing] = useState(null);
+  const [editForm, setEditForm] = useState({ apiKey: '', baseUrl: '', enabled: 1 });
+
+  useEffect(() => {
+    fetchConfigs();
+  }, []);
+
+  const fetchConfigs = async () => {
+    try {
+      const { configs } = await apiFetch('/admin/providers/config', {
+        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' }
+      });
+      setConfigs(configs || []);
+    } catch { /* ignore */ }
+  };
 
   const runHealthCheck = async () => {
     setChecking(true);
@@ -547,12 +563,35 @@ function ProvidersPage({ providers }) {
     setChecking(false);
   };
 
+  const saveConfig = async (provider) => {
+    try {
+      await apiFetch(`/admin/providers/config/${provider}`, {
+        method: 'POST',
+        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' },
+        body: JSON.stringify(editForm),
+      });
+      setEditing(null);
+      fetchConfigs();
+    } catch (e) {
+      alert("Error saving: " + e.message);
+    }
+  };
+
+  const availableProviders = [
+    { id: 'openai', name: 'OpenAI', defaultBase: 'https://api.openai.com/v1', models: 'GPT-4o, o3-mini' },
+    { id: 'anthropic', name: 'Anthropic', defaultBase: 'https://api.anthropic.com/v1', models: 'Claude 3.5 Sonnet' },
+    { id: 'google', name: 'Google', defaultBase: 'https://generativelanguage.googleapis.com', models: 'Gemini 1.5 Pro, 2.0 Flash' },
+    { id: 'groq', name: 'Groq', defaultBase: 'https://api.groq.com/openai/v1', models: 'Llama 3, Mixtral' },
+    { id: 'mistral', name: 'Mistral', defaultBase: 'https://api.mistral.ai/v1', models: 'Mistral Large' },
+    { id: 'ollama', name: 'Ollama', defaultBase: 'http://localhost:11434', models: 'Local/Custom Models' },
+  ];
+
   return (
     <div className="animate-fade-in">
       <div className="page-header">
         <div>
           <h2 className="page-title">Provider Management</h2>
-          <p className="page-subtitle">Monitor LLM provider health and configure failover</p>
+          <p className="page-subtitle">Configure API keys, manage dynamically, and monitor health</p>
         </div>
         <button className="btn btn-primary" onClick={runHealthCheck} disabled={checking}>
           {checking ? '⏳ Checking...' : '🔍 Run Health Check'}
@@ -568,20 +607,8 @@ function ProvidersPage({ providers }) {
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: 'var(--space-md)' }}>
               <div className="provider-stat">
-                <span>Status</span>
-                <span className={`badge ${p.status === 'healthy' ? 'badge-emerald' : p.status === 'degraded' ? 'badge-amber' : 'badge-rose'}`}>
-                  {p.status}
-                </span>
-              </div>
-              <div className="provider-stat">
                 <span>Total Requests</span>
                 <span className="provider-stat-value">{formatNumber(p.total_requests)}</span>
-              </div>
-              <div className="provider-stat">
-                <span>Total Errors</span>
-                <span className="provider-stat-value" style={{ color: p.total_errors > 0 ? 'var(--accent-rose)' : 'inherit' }}>
-                  {p.total_errors}
-                </span>
               </div>
               <div className="provider-stat">
                 <span>Error Rate</span>
@@ -591,35 +618,68 @@ function ProvidersPage({ providers }) {
                 <span>Avg Latency</span>
                 <span className="provider-stat-value">{formatMs(p.avg_latency_ms)}</span>
               </div>
-              {p.last_error && (
-                <div style={{ fontSize: '0.7rem', color: 'var(--accent-rose)', marginTop: '4px', wordBreak: 'break-all' }}>
-                  Last error: {p.last_error.substring(0, 100)}
-                </div>
-              )}
             </div>
           </div>
         ))}
       </div>
 
-      {/* Provider Configuration Reference */}
       <div className="card">
         <div className="card-header">
-          <span className="card-title">Provider Configuration</span>
+          <span className="card-title">Live API Configuration</span>
         </div>
-        <div style={{ display: 'grid', gap: 'var(--space-md)', padding: 'var(--space-md) 0' }}>
-          {[
-            { name: 'OpenAI', env: 'OPENAI_API_KEY', models: 'GPT-4o, GPT-4o-mini, o1, o3-mini', status: providers?.configured?.find(c => c.name === 'openai')?.status },
-            { name: 'Anthropic', env: 'ANTHROPIC_API_KEY', models: 'Claude 3.5 Sonnet, Claude 3 Haiku, Claude Opus', status: providers?.configured?.find(c => c.name === 'anthropic')?.status },
-            { name: 'Google', env: 'GOOGLE_API_KEY', models: 'Gemini 2.0 Flash, Gemini 1.5 Pro', status: providers?.configured?.find(c => c.name === 'google')?.status },
-            { name: 'Ollama', env: 'OLLAMA_BASE_URL', models: 'Llama 3, Mistral, CodeLlama, Phi-3, Qwen', status: providers?.configured?.find(c => c.name === 'ollama')?.status },
-          ].map(p => (
-            <div key={p.name} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', padding: 'var(--space-sm)', borderRadius: 'var(--border-radius-sm)', background: 'var(--bg-glass)' }}>
-              <span className={`status-dot ${p.status?.healthy ? 'healthy' : 'unknown'}`} />
-              <span style={{ fontWeight: 600, minWidth: 80 }}>{p.name}</span>
-              <code style={{ fontSize: '0.7rem', color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>{p.env}</code>
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', marginLeft: 'auto' }}>{p.models}</span>
-            </div>
-          ))}
+        <div style={{ display: 'grid', gap: 'var(--space-md)', padding: '16px 0' }}>
+          {availableProviders.map(p => {
+            const dbConf = configs.find(c => c.provider === p.id) || {};
+            const isEditing = editing === p.id;
+            const isEnvActive = providers?.configured?.find(c => c.name === p.id)?.status; 
+            
+            return (
+              <div key={p.id} style={{ padding: 'var(--space-md)', borderRadius: 'var(--border-radius-sm)', background: 'var(--bg-glass)', border: '1px solid var(--border-primary)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: isEditing ? '16px' : 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <span className={`status-dot ${isEnvActive ? 'healthy' : 'unknown'}`} />
+                    <span style={{ fontWeight: 600, fontSize: '1.05rem' }}>{p.name}</span>
+                    {!isEditing && <span style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)' }}>{p.models}</span>}
+                  </div>
+                  {!isEditing ? (
+                    <button className="btn btn-sm" onClick={() => {
+                      setEditing(p.id);
+                      setEditForm({ apiKey: dbConf.api_key || '', baseUrl: dbConf.base_url || p.defaultBase, enabled: dbConf.enabled !== 0 ? 1 : 0 });
+                    }}>Configure</button>
+                  ) : (
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button className="btn btn-sm" onClick={() => setEditing(null)}>Cancel</button>
+                      <button className="btn btn-sm btn-primary" onClick={() => saveConfig(p.id)}>Save Hot-Swap</button>
+                    </div>
+                  )}
+                </div>
+
+                {isEditing && (
+                  <div style={{ display: 'grid', gap: '12px', marginTop: '12px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.75rem', marginBottom: '4px', color: 'var(--text-secondary)' }}>API Key</label>
+                      <input 
+                        type="password" 
+                        value={editForm.apiKey} 
+                        onChange={e => setEditForm({...editForm, apiKey: e.target.value})}
+                        style={{ width: '100%', padding: '8px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                        placeholder={`e.g. sk-...`}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.75rem', marginBottom: '4px', color: 'var(--text-secondary)' }}>Base URL</label>
+                      <input 
+                        type="text" 
+                        value={editForm.baseUrl} 
+                        onChange={e => setEditForm({...editForm, baseUrl: e.target.value})}
+                        style={{ width: '100%', padding: '8px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>
