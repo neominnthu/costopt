@@ -42,6 +42,29 @@ class TelemetryCollector {
 
     // SSE subscribers for live dashboard updates
     this.subscribers = new Set();
+
+    // Per-Organization specific counters
+    this.orgMetrics = {
+      // 'org_default': { totalRequests: 0, ... }
+    };
+  }
+
+  _getOrgMetric(orgId = 'org_default') {
+    if (!this.orgMetrics[orgId]) {
+      this.orgMetrics[orgId] = {
+        totalRequests: 0,
+        totalTokens: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        totalCostUsd: 0,
+        cacheHits: 0,
+        cacheMisses: 0,
+        piiDetections: 0,
+        latencyWindow: [],
+        savings: { caching: 0, compression: 0, routing: 0 }
+      };
+    }
+    return this.orgMetrics[orgId];
   }
 
   /**
@@ -99,6 +122,23 @@ class TelemetryCollector {
       this.savings.routing += data.routingSavings;
     }
 
+    // ─── PER-ORG TRACKING ───
+    const org = this._getOrgMetric(data.orgId);
+    org.totalRequests++;
+    org.totalTokens += data.totalTokens || 0;
+    org.totalInputTokens += data.inputTokens || 0;
+    org.totalOutputTokens += data.outputTokens || 0;
+    org.totalCostUsd += data.totalCostUsd || 0;
+    if (data.cacheHit) org.cacheHits++; else org.cacheMisses++;
+    if (data.piiDetected) org.piiDetections++;
+    if (data.latencyMs) {
+      org.latencyWindow.push(data.latencyMs);
+      if (org.latencyWindow.length > 100) org.latencyWindow.shift();
+    }
+    if (data.cacheHit) org.savings.caching += data.estimatedSavings || data.totalCostUsd || 0;
+    if (data.compressionSavings) org.savings.compression += data.compressionSavings;
+    if (data.routingSavings) org.savings.routing += data.routingSavings;
+
     // Push to SSE subscribers
     this._broadcast({
       type: 'request',
@@ -110,6 +150,7 @@ class TelemetryCollector {
       latency: data.latencyMs,
       cacheHit: data.cacheHit,
       strategy: data.routingStrategy,
+      org: data.orgId
     });
   }
 
@@ -170,32 +211,47 @@ class TelemetryCollector {
   /**
    * Get full dashboard metrics snapshot
    */
-  getSnapshot() {
+  getSnapshot(orgId = null) {
     const uptime = Math.floor((Date.now() - this.startTime) / 1000);
-    const cacheTotal = this.counters.cacheHits + this.counters.cacheMisses;
+    
+    // If orgId is provided, return org-specific slice, otherwise return global
+    const source = orgId ? this._getOrgMetric(orgId) : this.counters;
+    const globalSavings = orgId ? this._getOrgMetric(orgId).savings : this.savings;
+    
+    const cacheTotal = (source.cacheHits || 0) + (source.cacheMisses || 0);
 
     return {
       uptime,
       uptimeFormatted: this._formatUptime(uptime),
-      counters: { ...this.counters },
-      latency: this.getLatencyPercentiles(),
+      orgId: orgId || 'all',
+      counters: { ...source },
+      latency: orgId ? this._calculatePercentiles(source.latencyWindow) : this.getLatencyPercentiles(),
       throughput: {
         current: this.getCurrentThroughput(),
         unit: 'rps',
       },
       cache: {
-        hitRate: cacheTotal > 0 ? (this.counters.cacheHits / cacheTotal * 100).toFixed(1) + '%' : '0%',
-        hits: this.counters.cacheHits,
-        misses: this.counters.cacheMisses,
+        hitRate: cacheTotal > 0 ? (source.cacheHits / cacheTotal * 100).toFixed(1) + '%' : '0%',
+        hits: source.cacheHits,
+        misses: source.cacheMisses,
       },
       savings: {
-        total: (this.savings.caching + this.savings.compression + this.savings.routing).toFixed(4),
+        total: (globalSavings.caching + globalSavings.compression + globalSavings.routing).toFixed(4),
         bySource: {
-          caching: this.savings.caching.toFixed(4),
-          compression: this.savings.compression.toFixed(4),
-          routing: this.savings.routing.toFixed(4),
+          caching: Number(globalSavings.caching || 0).toFixed(4),
+          compression: Number(globalSavings.compression || 0).toFixed(4),
+          routing: Number(globalSavings.routing || 0).toFixed(4),
         },
       },
+    };
+  }
+
+  _calculatePercentiles(window) {
+    if (!window || window.length === 0) return { avg: 0 };
+    const sorted = [...window].sort((a, b) => a - b);
+    return {
+        p50: sorted[Math.floor(sorted.length * 0.5)],
+        avg: Math.round(sorted.reduce((s, v) => s + v, 0) / sorted.length)
     };
   }
 

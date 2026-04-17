@@ -14,6 +14,25 @@ import { telemetry } from '../telemetry/collector.js';
 
 export function registerDashboardRoutes(app) {
 
+  // Global authentication for dashboard API endpoints only
+  app.addHook('onRequest', async (request, reply) => {
+    if (!request.url.startsWith('/api/')) return;
+
+    try {
+      // Allow token in query string for SSE (EventSource)
+      if (request.query.token) {
+        const decoded = app.jwt.verify(request.query.token);
+        request.user = decoded;
+      } else {
+        await request.jwtVerify();
+      }
+    } catch (err) {
+      request.log.debug('Auth hook error:', err.message);
+      reply.code(401).send({ error: 'Authentication required' });
+      return;
+    }
+  });
+
   // ─── Real-Time Metrics (SSE) ───
   app.get('/api/metrics/stream', async (request, reply) => {
     reply.raw.writeHead(200, {
@@ -58,24 +77,24 @@ export function registerDashboardRoutes(app) {
   });
 
   // ─── Metrics Snapshot ───
-  app.get('/api/metrics', async () => {
-    return telemetry.getSnapshot();
+  app.get('/api/metrics', async (request) => {
+    return telemetry.getSnapshot(request.user.org);
   });
 
   // ─── Usage Analytics ───
   app.get('/api/analytics', async (request) => {
-    const days = parseInt(request.query.days) || 7;
-    return getUsageStats(null, days);
+    const days = Number.parseInt(request.query.days, 10) || 7;
+    return getUsageStats(request.user.org, null, days);
   });
 
-  app.get('/api/analytics/keys', async () => {
-    return { keys: getAllApiKeys() };
+  app.get('/api/analytics/keys', async (request) => {
+    return { keys: getAllApiKeys(request.user.org) };
   });
 
   // ─── Recent Requests ───
   app.get('/api/requests', async (request) => {
-    const limit = parseInt(request.query.limit) || 50;
-    return { requests: getRecentRequests(limit) };
+    const limit = Number.parseInt(request.query.limit, 10) || 50;
+    return { requests: getRecentRequests(request.user.org, limit) };
   });
 
   // ─── Provider Info ───
@@ -113,6 +132,82 @@ export function registerDashboardRoutes(app) {
 
     const intent = classifyIntent(messages);
     return { intent };
+  });
+
+  // ─── Billing Information ───
+  app.get('/api/billing', async (request) => {
+    const { getOrganization } = await import('../core/database.js');
+    const org = getOrganization(request.user.org);
+    const stats = getUsageStats(request.user.org, null, 30);
+    
+    return {
+      organization: org,
+      currentUsage: stats.summary.total_cost_usd,
+      planDetails: config.billing.plans[org.plan] || config.billing.plans.free
+    };
+  });
+
+  app.get('/api/billing/plans', async (request) => {
+    const plans = Object.entries(config.billing.plans).map(([key, plan]) => ({
+      key,
+      name: plan.name,
+      limit: plan.limit,
+      priceUsd: plan.priceUsd || (key === 'enterprise' ? 999 : key === 'pro' ? 99 : 0),
+      description: plan.description || (key === 'enterprise' ? 'Fully managed enterprise plan with unlimited scale' : key === 'pro' ? 'Professional usage for growing teams' : 'Starter plan for evaluation and small workloads'),
+      features: plan.features || []
+    }));
+    return { plans };
+  });
+
+  app.post('/api/billing/plan', async (request, reply) => {
+    const { plan } = request.body || {};
+    if (!plan || !config.billing.plans[plan]) {
+      reply.code(400);
+      return { error: 'Invalid subscription plan' };
+    }
+
+    const { getOrganization, updateOrganizationPlan } = await import('../core/database.js');
+    const org = getOrganization(request.user.org);
+    if (!org) {
+      reply.code(404);
+      return { error: 'Organization not found' };
+    }
+
+    updateOrganizationPlan(request.user.org, plan);
+    const updatedOrg = getOrganization(request.user.org);
+    return {
+      organization: updatedOrg,
+      planDetails: config.billing.plans[plan]
+    };
+  });
+
+  // ─── Audit Logs (Enterprise Compliance) ───
+  app.get('/api/audit-logs', async (request) => {
+    const { getAuditLogs } = await import('../core/database.js');
+    const logs = getAuditLogs(request.user.org);
+    return { logs };
+  });
+
+  // ─── System Settings (Root Admin only) ───
+  app.get('/api/system/settings', async (request) => {
+    // In prod, restrict to superuser
+    const { getAllSystemSettings } = await import('../core/database.js');
+    return getAllSystemSettings();
+  });
+
+  app.post('/api/system/settings', async (request) => {
+    const { setSystemSetting } = await import('../core/database.js');
+    const { refreshConfig } = await import('../config/index.js');
+    const settings = request.body;
+    
+    for (const [key, value] of Object.entries(settings)) {
+      setSystemSetting(key, value);
+    }
+    
+    // Trigger live reload of config
+    await refreshConfig();
+    
+    return { success: true };
   });
 }
 

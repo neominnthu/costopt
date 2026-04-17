@@ -3,7 +3,7 @@
  * Management endpoints for API keys, configuration, and system controls.
  */
 import {
-  createApiKey, getAllApiKeys, revokeApiKey,
+  createApiKey, getAllApiKeys, revokeApiKey, updateApiKey,
   getUsageStats, getRecentRequests, getProviderHealth,
   getAllProviderConfigs, saveProviderConfig
 } from '../core/database.js';
@@ -16,32 +16,39 @@ import config from '../config/index.js';
 /**
  * Simple admin auth middleware
  */
-function requireAdmin(request, reply) {
+async function requireAdmin(request, reply) {
+  // 1. Try static API Key (for CLI/scripts)
   const authHeader = request.headers['authorization'];
   const xApiKey = request.headers['x-api-key'];
   const adminKey = config.admin.apiKey;
-
   const providedKey = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : xApiKey;
 
-  if (providedKey !== adminKey) {
-    reply.code(403);
-    return { error: { message: 'Admin access required', type: 'forbidden' } };
+  if (providedKey === adminKey) return null;
+
+  // 2. Try JWT Auth
+  try {
+    await request.jwtVerify();
+    if (request.user.role === 'admin') return null;
+  } catch (err) {
+    // JWT verification failed, continue to error response
+    request.log.debug('JWT verification failed for admin request:', err.message);
   }
-  return null; // Auth passed
+
+  reply.code(403);
+  return { error: { message: 'Unauthorized', type: 'forbidden' } };
 }
 
 export function registerAdminRoutes(app) {
-
-  // ─── API Key Management ───
-
   app.get('/admin/keys', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
-    return { keys: getAllApiKeys() };
+
+    const keys = getAllApiKeys();
+    return { keys };
   });
 
   app.post('/admin/keys', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     const { name, team, tier, maxTokensPerMinute, maxDailyBudgetUsd, maxMonthlyBudgetUsd, allowedModels } = request.body || {};
@@ -50,8 +57,8 @@ export function registerAdminRoutes(app) {
       team: team || 'default',
       tier: tier || 'standard',
       maxTokensPerMinute: maxTokensPerMinute || 100000,
-      maxDailyBudgetUsd: maxDailyBudgetUsd || 50.0,
-      maxMonthlyBudgetUsd: maxMonthlyBudgetUsd || 1000.0,
+      maxDailyBudgetUsd: maxDailyBudgetUsd || 50,
+      maxMonthlyBudgetUsd: maxMonthlyBudgetUsd || 1000,
       allowedModels: allowedModels || '*',
     });
 
@@ -63,8 +70,25 @@ export function registerAdminRoutes(app) {
     };
   });
 
+  app.put('/admin/keys/:id', async (request, reply) => {
+    const authErr = await requireAdmin(request, reply);
+    if (authErr) return authErr;
+
+    const { name, team, tier, maxTokensPerMinute, maxDailyBudgetUsd, maxMonthlyBudgetUsd, allowedModels } = request.body || {};
+    const success = updateApiKey(request.params.id, {
+      name, team, tier, maxTokensPerMinute, maxDailyBudgetUsd, maxMonthlyBudgetUsd, allowedModels
+    });
+
+    if (!success) {
+      reply.code(404);
+      return { error: { message: 'API key not found or no valid updates provided', type: 'not_found' } };
+    }
+
+    return { message: 'API key updated successfully' };
+  });
+
   app.delete('/admin/keys/:id', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     revokeApiKey(request.params.id);
@@ -74,26 +98,26 @@ export function registerAdminRoutes(app) {
   // ─── Analytics ───
 
   app.get('/admin/analytics', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
-    const days = parseInt(request.query.days) || 7;
+    const days = Number.parseInt(request.query.days, 10) || 7;
     const apiKeyId = request.query.apiKeyId || null;
     return getUsageStats(apiKeyId, days);
   });
 
   app.get('/admin/requests', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
-    const limit = parseInt(request.query.limit) || 50;
+    const limit = Number.parseInt(request.query.limit, 10) || 50;
     return { requests: getRecentRequests(limit) };
   });
 
   // ─── Provider Health ───
 
   app.get('/admin/providers', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     return {
@@ -103,7 +127,7 @@ export function registerAdminRoutes(app) {
   });
 
   app.post('/admin/providers/healthcheck', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     const results = await runHealthChecks();
@@ -111,17 +135,18 @@ export function registerAdminRoutes(app) {
   });
 
   app.get('/admin/providers/config', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
     return { configs: getAllProviderConfigs() };
   });
 
   app.post('/admin/providers/config/:provider', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
     
     const { apiKey, baseUrl, enabled } = request.body || {};
-    const success = saveProviderConfig(request.params.provider, apiKey, baseUrl, enabled !== undefined ? enabled : 1);
+    const enabled_val = enabled === undefined ? 1 : enabled;
+    const success = saveProviderConfig(request.params.provider, apiKey, baseUrl, enabled_val);
     
     return { success, message: 'Provider configuration updated. In-memory hot swap applied.' };
   });
@@ -129,14 +154,14 @@ export function registerAdminRoutes(app) {
   // ─── Cache Management ───
 
   app.get('/admin/cache', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     return getCacheStatistics();
   });
 
   app.delete('/admin/cache', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     const result = await invalidateCache();
@@ -146,24 +171,25 @@ export function registerAdminRoutes(app) {
   // ─── Rate Limits ───
 
   app.get('/admin/rate-limits', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     return getAllBucketStatuses();
   });
 
   app.post('/admin/rate-limits/reset/:keyId', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     const success = resetBucket(request.params.keyId);
-    return { success, message: success ? 'Bucket reset' : 'Bucket not found' };
+    const message = success ? 'Bucket reset' : 'Bucket not found';
+    return { success, message };
   });
 
   // ─── Model Pricing ───
 
   app.get('/admin/pricing', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     return { models: getAllPricing() };
@@ -172,7 +198,7 @@ export function registerAdminRoutes(app) {
   // ─── System Info ───
 
   app.get('/admin/system', async (request, reply) => {
-    const authErr = requireAdmin(request, reply);
+    const authErr = await requireAdmin(request, reply);
     if (authErr) return authErr;
 
     return {
@@ -189,4 +215,4 @@ export function registerAdminRoutes(app) {
   });
 }
 
-export default { registerAdminRoutes };
+export default registerAdminRoutes;

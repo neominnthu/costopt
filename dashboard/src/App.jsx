@@ -3,11 +3,32 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 // ─── API Helper ───
 const API_BASE = '';
 async function apiFetch(path, opts = {}) {
+  const token = localStorage.getItem('nb_token');
+  const headers = { 
+    'Content-Type': 'application/json', 
+    ...opts.headers 
+  };
+  
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...opts.headers },
+    headers,
     ...opts,
   });
-  if (!res.ok) throw new Error(`API Error: ${res.status}`);
+
+  if (res.status === 401 && !path.includes('/auth/login') && !path.includes('/auth/me')) {
+    if (token) {
+      localStorage.removeItem('nb_token');
+      globalThis.location.reload();
+    }
+  }
+
+  if (!res.ok) {
+    const errorJson = await res.json().catch(() => ({}));
+    throw new Error(errorJson.error || `API Error: ${res.status}`);
+  }
   return res.json();
 }
 
@@ -63,6 +84,8 @@ const TIER_BADGES = {
 // MAIN APP
 // ══════════════════════════════════════════════════════════════
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [activePage, setActivePage] = useState('overview');
   const [metrics, setMetrics] = useState(null);
   const [analytics, setAnalytics] = useState(null);
@@ -70,14 +93,28 @@ export default function App() {
   const [providers, setProviders] = useState(null);
   const [cache, setCache] = useState(null);
   const [pricing, setPricing] = useState([]);
-  const [rateLimits, setRateLimits] = useState(null);
-  const [loading, setLoading] = useState(true);
   const eventSourceRef = useRef(null);
+
+  // ─── Auth Verification ───
+  useEffect(() => {
+    const token = localStorage.getItem('nb_token');
+    if (!token) {
+      setAuthChecking(false);
+      return;
+    }
+    apiFetch('/auth/me')
+      .then(data => setUser(data.user))
+      .catch(() => localStorage.removeItem('nb_token'))
+      .finally(() => setAuthChecking(false));
+  }, []);
 
   // ─── Data Fetching ───
   const fetchAll = useCallback(async () => {
+    // Only set main loading true if it's the very first load
+    // const isInitial = !metrics && !analytics;
+
     try {
-      const [metricsData, analyticsData, requestsData, providersData, cacheData, pricingData, rateLimitData] = await Promise.allSettled([
+      const results = await Promise.allSettled([
         apiFetch('/api/metrics'),
         apiFetch('/api/analytics?days=7'),
         apiFetch('/api/requests?limit=50'),
@@ -87,28 +124,35 @@ export default function App() {
         apiFetch('/api/rate-limits'),
       ]);
 
-      if (metricsData.status === 'fulfilled') setMetrics(metricsData.value);
-      if (analyticsData.status === 'fulfilled') setAnalytics(analyticsData.value);
-      if (requestsData.status === 'fulfilled') setRequests(requestsData.value.requests || []);
-      if (providersData.status === 'fulfilled') setProviders(providersData.value);
-      if (cacheData.status === 'fulfilled') setCache(cacheData.value);
-      if (pricingData.status === 'fulfilled') setPricing(pricingData.value.models || []);
-      if (rateLimitData.status === 'fulfilled') setRateLimits(rateLimitData.value);
+      const [m, a, r, p, c, pr, rl] = results;
+
+      if (m.status === 'fulfilled') setMetrics(m.value);
+      if (a.status === 'fulfilled') setAnalytics(a.value);
+      if (r.status === 'fulfilled') setRequests(r.value.requests || []);
+      if (p.status === 'fulfilled') setProviders(p.value);
+      if (c.status === 'fulfilled') setCache(c.value);
+      if (pr.status === 'fulfilled') setPricing(pr.value.models || []);
+      if (rl.status === 'fulfilled') {
+        // Rate limits data fetched but not currently used in UI
+      }
     } catch (err) {
       console.error('Fetch error:', err);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [metrics, analytics]);
 
   // ─── SSE Real-Time Connection ───
   useEffect(() => {
+    if (!user) return; // Prevent background fetches from triggering 401 reloads when unauthenticated
+
     fetchAll();
     const interval = setInterval(fetchAll, 8000);
 
     // SSE connection
     try {
-      const es = new EventSource('/api/metrics/stream');
+      const token = localStorage.getItem('nb_token');
+      const es = new EventSource(`${API_BASE}/api/metrics/stream?token=${token}`);
       eventSourceRef.current = es;
       es.onmessage = (event) => {
         try {
@@ -125,11 +169,12 @@ export default function App() {
       clearInterval(interval);
       eventSourceRef.current?.close();
     };
-  }, [fetchAll]);
+  }, [fetchAll, user]);
 
   const navItems = [
     { id: 'overview', icon: '📊', label: 'Overview', section: 'Dashboards' },
     { id: 'analytics', icon: '📈', label: 'Analytics', section: 'Dashboards' },
+    { id: 'playground', icon: '🎮', label: 'Playground', section: 'Operations' },
     { id: 'requests', icon: '📋', label: 'Request Log', section: 'Operations' },
     { id: 'providers', icon: '🔌', label: 'Providers', section: 'Operations' },
     { id: 'routing', icon: '🧭', label: 'Routing', section: 'Operations' },
@@ -137,9 +182,23 @@ export default function App() {
     { id: 'pricing', icon: '💰', label: 'Model Pricing', section: 'Optimization' },
     { id: 'security', icon: '🛡️', label: 'Security', section: 'Governance' },
     { id: 'keys', icon: '🔑', label: 'API Keys', section: 'Governance' },
+    { id: 'billing', icon: '💳', label: 'Subscription', section: 'Governance' },
+    { id: 'audit', icon: '📋', label: 'Audit Log', section: 'Governance' },
+    { id: 'settings', icon: '⚙️', label: 'General Settings', section: 'Governance' },
   ];
 
   const sections = [...new Set(navItems.map(n => n.section))];
+
+  const logout = () => {
+    localStorage.removeItem('nb_token');
+    globalThis.location.reload();
+  };
+
+  if (authChecking) return <div className="app-loader">Initializing Security Layer...</div>;
+  if (!user) return <LoginPage onLogin={(userData, token) => {
+    localStorage.setItem('nb_token', token);
+    setUser(userData);
+  }} />;
 
   return (
     <div className="app-layout">
@@ -172,8 +231,16 @@ export default function App() {
           </div>
         ))}
 
-        <div className="sidebar-footer">
-          <div className="live-indicator">
+          <div className="sidebar-footer">
+            <div style={{ padding: '0 0.5rem 1rem 0.5rem' }}>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', marginBottom: 8 }}>Authenticated as</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'var(--bg-glass)', padding: 8, borderRadius: 8 }}>
+                <div style={{ width: 24, height: 24, borderRadius: '50%', background: 'var(--accent-indigo)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.7rem' }}>👤</div>
+                <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '0.8rem' }}>{user.email}</div>
+              </div>
+              <button onClick={logout} className="btn-logout" style={{ width: '100%', marginTop: 8, background: 'transparent', border: '1px solid var(--border-primary)', color: 'var(--text-secondary)', padding: '6px', borderRadius: 6, cursor: 'pointer', fontSize: '0.8rem' }}>Logout</button>
+            </div>
+            <div className="live-indicator">
             <span className="live-dot" />
             Live Connected
           </div>
@@ -190,6 +257,7 @@ export default function App() {
       <main className="main-content">
         {activePage === 'overview' && <OverviewPage metrics={metrics} analytics={analytics} cache={cache} providers={providers} />}
         {activePage === 'analytics' && <AnalyticsPage analytics={analytics} />}
+        {activePage === 'playground' && <PlaygroundPage pricing={pricing} />}
         {activePage === 'requests' && <RequestLogPage requests={requests} />}
         {activePage === 'providers' && <ProvidersPage providers={providers} />}
         {activePage === 'routing' && <RoutingPage analytics={analytics} />}
@@ -197,6 +265,9 @@ export default function App() {
         {activePage === 'pricing' && <PricingPage pricing={pricing} />}
         {activePage === 'security' && <SecurityPage metrics={metrics} />}
         {activePage === 'keys' && <KeysPage />}
+        {activePage === 'billing' && <BillingPage />}
+        {activePage === 'audit' && <AuditLogPage />}
+        {activePage === 'settings' && <SettingsPage />}
       </main>
     </div>
   );
@@ -228,37 +299,51 @@ function OverviewPage({ metrics, analytics, cache, providers }) {
       <div className="stats-grid">
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">📡</div>
-          <div className="stat-label">Total Requests</div>
-          <div className="stat-value">{formatNumber(counters.totalRequests || summary.total_requests)}</div>
-          <div className="stat-sub">{metrics?.throughput?.current || 0} req/s</div>
+          <div className="stat-label" title="Total API calls processed by the gateway">Total Requests</div>
+          <div className="stat-value">
+            {metrics ? formatNumber(counters.totalRequests || summary.total_requests) : <div className="skeleton skeleton-text" />}
+          </div>
+          <div className="stat-sub">
+            {metrics ? `${metrics?.throughput?.current || 0} req/s` : <div className="skeleton skeleton-text" style={{ width: '50%' }} />}
+          </div>
         </div>
 
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">🪙</div>
-          <div className="stat-label">Tokens Processed</div>
-          <div className="stat-value">{formatNumber(counters.totalTokens || summary.total_tokens)}</div>
-          <div className="stat-sub">In: {formatNumber(counters.totalInputTokens)} / Out: {formatNumber(counters.totalOutputTokens)}</div>
+          <div className="stat-label" title="Aggregated input and output tokens across all models">Tokens Processed</div>
+          <div className="stat-value">
+            {metrics ? formatNumber(counters.totalTokens || summary.total_tokens) : <div className="skeleton skeleton-text" />}
+          </div>
+          <div className="stat-sub">
+             {metrics ? `In: ${formatNumber(counters.totalInputTokens)} / Out: ${formatNumber(counters.totalOutputTokens)}` : <div className="skeleton skeleton-text" style={{ width: '70%' }} />}
+          </div>
         </div>
 
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">💵</div>
-          <div className="stat-label">Total Cost</div>
-          <div className="stat-value">{formatCost(counters.totalCostUsd || summary.total_cost_usd)}</div>
-          <div className="stat-sub">7-day spend</div>
+          <div className="stat-label" title="Accrued cost for current billing period (7-day window)">Total Cost</div>
+          <div className="stat-value">
+            {metrics ? formatCost(counters.totalCostUsd || summary.total_cost_usd) : <div className="skeleton skeleton-text" />}
+          </div>
+          <div className="stat-sub">{metrics ? '7-day rolling spend' : <div className="skeleton skeleton-text" style={{ width: '40%' }} />}</div>
         </div>
 
         <div className="stat-card savings-highlight animate-slide-up">
           <div className="stat-icon">💎</div>
-          <div className="stat-label">Total Savings</div>
-          <div className="stat-value">{formatCost(parseFloat(savings.total || 0))}</div>
-          <div className="stat-sub">Cache + Routing + Compression</div>
+          <div className="stat-label" title="Accumulated savings from Cache hits, Adaptive Routing, and Prompt Compression">Total Savings</div>
+          <div className="stat-value">
+            {metrics ? formatCost(parseFloat(savings.total || 0)) : <div className="skeleton skeleton-text" />}
+          </div>
+          <div className="stat-sub">{metrics ? 'Cache + Routing + Compression' : <div className="skeleton skeleton-text" style={{ width: '80%' }} />}</div>
         </div>
 
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">⚡</div>
-          <div className="stat-label">Cache Hit Rate</div>
-          <div className="stat-value">{cacheHitRate}</div>
-          <div className="stat-sub">{counters.cacheHits || 0} hits / {(counters.cacheHits || 0) + (counters.cacheMisses || 0)} total</div>
+          <div className="stat-label" title="Global efficacy rate across Hybrid Semantic and Exact match layers">Cache Hit Rate</div>
+          <div className="stat-value">
+             {metrics ? cacheHitRate : <div className="skeleton skeleton-text" />}
+          </div>
+          <div className="stat-sub">{metrics ? 'Optimized Layer 1+2' : <div className="skeleton skeleton-text" style={{ width: '50%' }} />}</div>
         </div>
 
         <div className="stat-card animate-slide-up">
@@ -363,19 +448,19 @@ function AnalyticsPage({ analytics }) {
       <div className="stats-grid" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
         <div className="stat-card animate-slide-up">
           <div className="stat-label">Total Spend</div>
-          <div className="stat-value">{formatCost(summary.total_cost_usd)}</div>
+          <div className="stat-value">{data ? formatCost(summary.total_cost_usd) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-label">Total Requests</div>
-          <div className="stat-value">{formatNumber(summary.total_requests)}</div>
+          <div className="stat-value">{data ? formatNumber(summary.total_requests) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-label">Tokens Processed</div>
-          <div className="stat-value">{formatNumber(summary.total_tokens)}</div>
+          <div className="stat-value">{data ? formatNumber(summary.total_tokens) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-label">Avg Compression</div>
-          <div className="stat-value">{((summary.avg_compression_ratio || 1) * 100).toFixed(0)}%</div>
+          <div className="stat-value">{data ? ((summary.avg_compression_ratio || 1) * 100).toFixed(0) + '%' : <div className="skeleton skeleton-text" />}</div>
         </div>
       </div>
 
@@ -464,6 +549,14 @@ function AnalyticsPage({ analytics }) {
 // REQUEST LOG PAGE
 // ══════════════════════════════════════════════════════════════
 function RequestLogPage({ requests }) {
+  const [search, setSearch] = useState('');
+  
+  const filtered = requests.filter(r => 
+    r.model.toLowerCase().includes(search.toLowerCase()) ||
+    r.provider.toLowerCase().includes(search.toLowerCase()) ||
+    r.routing_strategy?.toLowerCase().includes(search.toLowerCase())
+  );
+
   return (
     <div className="animate-fade-in">
       <div className="page-header">
@@ -471,7 +564,17 @@ function RequestLogPage({ requests }) {
           <h2 className="page-title">Request Log</h2>
           <p className="page-subtitle">Real-time audit trail of all proxy requests</p>
         </div>
-        <span className="badge badge-indigo">{requests.length} recent</span>
+        <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
+          <input 
+            type="text" 
+            placeholder="Search by model, provider..."
+            className="form-input"
+            style={{ width: 250, padding: '8px 12px', background: 'var(--bg-glass)', borderRadius: 8, border: '1px solid var(--border-primary)', color: '#fff' }}
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+          />
+          <span className="badge badge-indigo">{filtered.length} visible</span>
+        </div>
       </div>
 
       <div className="card">
@@ -502,7 +605,7 @@ function RequestLogPage({ requests }) {
                       {r.provider}
                     </span>
                   </td>
-                  <td><span className="badge badge-slate">{r.routing_strategy}</span></td>
+                  <td><span className="badge badge-slate" title={r.intelligence_reasoning}>{r.routing_strategy}</span></td>
                   <td>{formatNumber(r.input_tokens)}</td>
                   <td>{formatNumber(r.output_tokens)}</td>
                   <td style={{ color: 'var(--accent-amber)' }}>{formatCost(r.total_cost_usd)}</td>
@@ -545,9 +648,7 @@ function ProvidersPage({ providers }) {
 
   const fetchConfigs = async () => {
     try {
-      const { configs } = await apiFetch('/admin/providers/config', {
-        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' }
-      });
+      const { configs } = await apiFetch('/admin/providers/config');
       setConfigs(configs || []);
     } catch { /* ignore */ }
   };
@@ -557,7 +658,6 @@ function ProvidersPage({ providers }) {
     try {
       await apiFetch('/admin/providers/healthcheck', {
         method: 'POST',
-        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' },
       });
     } catch { /* ignore */ }
     setChecking(false);
@@ -567,7 +667,6 @@ function ProvidersPage({ providers }) {
     try {
       await apiFetch(`/admin/providers/config/${provider}`, {
         method: 'POST',
-        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' },
         body: JSON.stringify(editForm),
       });
       setEditing(null);
@@ -772,17 +871,17 @@ function CachePage({ cache, metrics }) {
         <div className="stat-card savings-highlight animate-slide-up">
           <div className="stat-icon">⚡</div>
           <div className="stat-label">Combined Hit Rate</div>
-          <div className="stat-value">{metrics?.cache?.hitRate || '0%'}</div>
+          <div className="stat-value">{metrics ? metrics?.cache?.hitRate || '0%' : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">🎯</div>
           <div className="stat-label">Cache Hits</div>
-          <div className="stat-value">{formatNumber(metrics?.cache?.hits)}</div>
+          <div className="stat-value">{metrics ? formatNumber(metrics?.cache?.hits) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">💸</div>
           <div className="stat-label">Cost Saved By Cache</div>
-          <div className="stat-value">{formatCost(parseFloat(metrics?.savings?.bySource?.caching || 0))}</div>
+          <div className="stat-value">{metrics ? formatCost(parseFloat(metrics?.savings?.bySource?.caching || 0)) : <div className="skeleton skeleton-text" />}</div>
         </div>
       </div>
 
@@ -941,22 +1040,22 @@ function SecurityPage({ metrics }) {
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">🛡️</div>
           <div className="stat-label">PII Detections</div>
-          <div className="stat-value">{formatNumber(counters.piiDetections)}</div>
+          <div className="stat-value">{metrics ? formatNumber(counters.piiDetections) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">⏳</div>
           <div className="stat-label">Rate Limit Hits</div>
-          <div className="stat-value">{formatNumber(counters.rateLimitHits)}</div>
+          <div className="stat-value">{metrics ? formatNumber(counters.rateLimitHits) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">💳</div>
           <div className="stat-label">Budget Exceeded</div>
-          <div className="stat-value">{formatNumber(counters.budgetExceeded)}</div>
+          <div className="stat-value">{metrics ? formatNumber(counters.budgetExceeded) : <div className="skeleton skeleton-text" />}</div>
         </div>
         <div className="stat-card animate-slide-up">
           <div className="stat-icon">🔐</div>
           <div className="stat-label">Compressed Requests</div>
-          <div className="stat-value">{formatNumber(counters.compressionEvents)}</div>
+          <div className="stat-value">{metrics ? formatNumber(counters.compressionEvents) : <div className="skeleton skeleton-text" />}</div>
         </div>
       </div>
 
@@ -1031,9 +1130,28 @@ function KeysPage() {
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyResult, setNewKeyResult] = useState(null);
+  const [editingKey, setEditingKey] = useState(null);
+  const [editKeyForm, setEditKeyForm] = useState({
+    name: '',
+    team: 'default',
+    tier: 'standard',
+    maxTokensPerMinute: 100000,
+    maxDailyBudgetUsd: 50.0,
+    maxMonthlyBudgetUsd: 1000.0,
+    allowedModels: '*',
+  });
+
+  const loadKeys = async () => {
+    try {
+      const data = await apiFetch('/admin/keys');
+      setKeys(data.keys || []);
+    } catch (err) {
+      console.error('Failed to load API keys', err);
+    }
+  };
 
   useEffect(() => {
-    apiFetch('/api/analytics/keys').then(d => setKeys(d.keys || [])).catch(() => {});
+    loadKeys();
   }, []);
 
   const createKey = async () => {
@@ -1041,16 +1159,62 @@ function KeysPage() {
     try {
       const result = await apiFetch('/admin/keys', {
         method: 'POST',
-        headers: { 'X-Api-Key': 'nb-admin-change-me-in-production' },
         body: JSON.stringify({ name: newKeyName || 'New Key' }),
       });
       setNewKeyResult(result.key);
       setNewKeyName('');
-      apiFetch('/api/analytics/keys').then(d => setKeys(d.keys || [])).catch(() => {});
+      loadKeys();
     } catch (err) {
       console.error(err);
+      alert('Unable to create API key.');
     }
     setCreating(false);
+  };
+
+  const startEditingKey = (key) => {
+    setEditingKey(key.id);
+    setEditKeyForm({
+      name: key.name || '',
+      team: key.team || 'default',
+      tier: key.tier || 'standard',
+      maxTokensPerMinute: key.max_tokens_per_minute || 100000,
+      maxDailyBudgetUsd: key.max_daily_budget_usd || 50.0,
+      maxMonthlyBudgetUsd: key.max_monthly_budget_usd || 1000.0,
+      allowedModels: key.allowed_models || '*',
+    });
+  };
+
+  const cancelEdit = () => {
+    setEditingKey(null);
+  };
+
+  const saveKeyUpdate = async (id) => {
+    try {
+      await apiFetch(`/admin/keys/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(editKeyForm),
+      });
+      setEditingKey(null);
+      loadKeys();
+    } catch (err) {
+      console.error(err);
+      alert('Unable to update API key.');
+    }
+  };
+
+  const deleteKey = async (id) => {
+    const confirmed = window.confirm('Revoke this API key? This action cannot be undone.');
+    if (!confirmed) return;
+    try {
+      await apiFetch(`/admin/keys/${id}`, {
+        method: 'DELETE',
+      });
+      if (editingKey === id) setEditingKey(null);
+      loadKeys();
+    } catch (err) {
+      console.error(err);
+      alert('Unable to revoke API key.');
+    }
   };
 
   return (
@@ -1065,35 +1229,56 @@ function KeysPage() {
         </button>
       </div>
 
-      {/* Create Key Form */}
-      <div className="card" style={{ marginBottom: 'var(--space-xl)' }}>
-        <div className="card-header">
-          <span className="card-title">Create New Key</span>
-        </div>
-        <div style={{ display: 'flex', gap: 'var(--space-md)', alignItems: 'center' }}>
-          <input
-            type="text"
-            placeholder="Key name (e.g., production-backend)"
-            value={newKeyName}
-            onChange={e => setNewKeyName(e.target.value)}
-            style={{
-              flex: 1, padding: '8px 12px', background: 'var(--bg-glass)', border: '1px solid var(--border-primary)',
-              borderRadius: 'var(--border-radius-sm)', color: 'var(--text-primary)', fontFamily: 'var(--font-sans)',
-              fontSize: '0.85rem', outline: 'none',
-            }}
-          />
-          <button className="btn btn-primary" onClick={createKey} disabled={creating}>
-            {creating ? '⏳' : '+ Create Key'}
-          </button>
-        </div>
-        {newKeyResult && (
-          <div style={{ marginTop: 'var(--space-md)', padding: 'var(--space-md)', background: 'rgba(16, 185, 129, 0.1)', borderRadius: 'var(--border-radius-md)', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
-            <div style={{ fontSize: '0.75rem', color: 'var(--accent-emerald)', fontWeight: 600, marginBottom: 4 }}>✓ Key Created — Copy this now, it won't be shown again!</div>
-            <code style={{ fontSize: '0.85rem', color: 'var(--text-primary)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-              {newKeyResult.rawKey}
-            </code>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(350px, 1fr))', gap: 'var(--space-lg)', marginBottom: 'var(--space-lg)' }}>
+        {/* Create Key Form */}
+        <div className="card">
+          <div className="card-header"><span className="card-title">Create New Key</span></div>
+          <div style={{ display: 'flex', gap: 'var(--space-md)', alignItems: 'center', marginTop: 8 }}>
+            <input
+              type="text"
+              placeholder="Key name..."
+              value={newKeyName}
+              onChange={e => setNewKeyName(e.target.value)}
+              className="form-input"
+              style={{ flex: 1, padding: '8px 12px', background: 'var(--bg-glass)', border: '1px solid var(--border-primary)', borderRadius: 4, color: '#fff' }}
+            />
+            <button className="btn btn-primary" onClick={createKey} disabled={creating}>
+              {creating ? '⏳' : '+ Create'}
+            </button>
           </div>
-        )}
+          {newKeyResult && (
+            <div style={{ marginTop: 16, padding: 12, background: 'rgba(16, 185, 129, 0.1)', borderRadius: 8, border: '1px solid var(--accent-emerald)' }}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--accent-emerald)', marginBottom: 4 }}>✓ Copy Key (shown once):</div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <code style={{ fontSize: '0.86rem', wordBreak: 'break-all', color: '#fff', flex: 1 }}>{newKeyResult.rawKey}</code>
+                <button 
+                  onClick={() => {
+                    navigator.clipboard.writeText(newKeyResult.rawKey);
+                    alert('Key copied to clipboard!');
+                  }}
+                  className="btn btn-primary btn-sm"
+                  style={{ whiteSpace: 'nowrap' }}
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Connection Tooltip */}
+        <div className="card shadow-glow" style={{ border: '1px solid var(--border-accent)' }}>
+          <div className="card-header"><span className="card-title">🚀 Connect Everywhere</span></div>
+          <div style={{ marginTop: 8 }}>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: 12 }}>
+              OpenAI Compatible. Use in Cursor, OpenWebUI, or any LLM-powered app.
+            </p>
+            <div style={{ padding: 12, background: 'var(--bg-primary)', borderRadius: 8, border: '1px solid var(--border-primary)' }}>
+              <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: 'var(--text-tertiary)' }}>Base URL</div>
+              <code style={{ fontSize: '0.8rem', color: 'var(--accent-cyan)' }}>{window.location.origin}/v1</code>
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Keys Table */}
@@ -1104,34 +1289,97 @@ function KeysPage() {
               <tr>
                 <th>Name</th>
                 <th>Team</th>
-                <th>Tier</th>
-                <th>TPM Limit</th>
-                <th>Daily Budget</th>
-                <th>Monthly Budget</th>
+                <th>Daily Limit</th>
+                <th>Monthly Limit</th>
+                <th>TPM</th>
                 <th>Created</th>
                 <th>Status</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {keys.map(k => (
+              editingKey === k.id ? (
                 <tr key={k.id}>
-                  <td style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{k.name}</td>
+                  <td>
+                    <input
+                      type="text"
+                      value={editKeyForm.name}
+                      onChange={e => setEditKeyForm({ ...editKeyForm, name: e.target.value })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: 6, background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="text"
+                      value={editKeyForm.team}
+                      onChange={e => setEditKeyForm({ ...editKeyForm, team: e.target.value })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: 6, background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      value={editKeyForm.maxDailyBudgetUsd}
+                      onChange={e => setEditKeyForm({ ...editKeyForm, maxDailyBudgetUsd: parseFloat(e.target.value) || 0 })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: 6, background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      value={editKeyForm.maxMonthlyBudgetUsd}
+                      onChange={e => setEditKeyForm({ ...editKeyForm, maxMonthlyBudgetUsd: parseFloat(e.target.value) || 0 })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: 6, background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      value={editKeyForm.maxTokensPerMinute}
+                      onChange={e => setEditKeyForm({ ...editKeyForm, maxTokensPerMinute: parseInt(e.target.value, 10) || 0 })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: 6, background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', color: '#fff' }}
+                    />
+                  </td>
+                  <td style={{ color: 'var(--text-tertiary)' }}>{timeAgo(k.created_at)}</td>
+                  <td>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button className="btn btn-sm btn-primary" onClick={() => saveKeyUpdate(k.id)}>Save</button>
+                      <button className="btn btn-sm" onClick={cancelEdit}>Cancel</button>
+                    </div>
+                  </td>
+                  <td>
+                    <button className="btn btn-sm btn-rose" onClick={() => deleteKey(k.id)}>Revoke</button>
+                  </td>
+                </tr>
+              ) : (
+                <tr key={k.id}>
+                  <td style={{ fontWeight: 600, color: '#fff' }}>{k.name}</td>
                   <td><span className="badge badge-indigo">{k.team}</span></td>
-                  <td><span className={`badge ${k.tier === 'unlimited' ? 'badge-rose' : 'badge-slate'}`}>{k.tier}</span></td>
-                  <td>{formatNumber(k.max_tokens_per_minute)}</td>
                   <td>{formatCost(k.max_daily_budget_usd)}</td>
                   <td>{formatCost(k.max_monthly_budget_usd)}</td>
+                  <td>{formatNumber(k.max_tokens_per_minute)}</td>
                   <td style={{ color: 'var(--text-tertiary)' }}>{timeAgo(k.created_at)}</td>
                   <td>
                     <span className={`badge ${k.revoked_at ? 'badge-rose' : 'badge-emerald'}`}>
                       {k.revoked_at ? 'Revoked' : 'Active'}
                     </span>
                   </td>
+                  <td style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn btn-sm" onClick={() => startEditingKey(k)}>Edit</button>
+                    <button className="btn btn-sm btn-rose" onClick={() => deleteKey(k.id)}>Delete</button>
+                  </td>
                 </tr>
-              ))}
-              {keys.length === 0 && (
-                <tr><td colSpan="8" style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '32px' }}>No keys created yet</td></tr>
-              )}
+              )
+            ))}
+            {keys.length === 0 && (
+              <tr><td colSpan="8" style={{ textAlign: 'center', padding: 48, color: 'var(--text-tertiary)' }}>No keys generated.</td></tr>
+            )}
             </tbody>
           </table>
         </div>
@@ -1242,6 +1490,700 @@ function RoutingDonut({ data }) {
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// PLAYGROUND PAGE
+// ══════════════════════════════════════════════════════════════
+function PlaygroundPage({ pricing }) {
+  const [prompt, setPrompt] = useState('My name is john.doe@email.com and I need you to write a python script to scrape a website.');
+  const [strategy, setStrategy] = useState('cost-aware');
+  const [targetModel, setTargetModel] = useState('gpt-4o');
+  const [response, setResponse] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  const runTest = async () => {
+    setLoading(true);
+    setResponse(null);
+    setError(null);
+    
+    try {
+      const start = Date.now();
+      const payload = await apiFetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 
+          'X-Routing-Strategy': strategy
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          messages: [{ role: 'user', content: prompt }]
+        })
+      });
+      
+      const latency = Date.now() - start;
+      setResponse({ ...payload, _latency: latency });
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const models = [...new Set(pricing?.map(p => p.modelId) || [])];
+
+  return (
+    <div className="animate-fade-in">
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Developer Playground</h2>
+          <p className="page-subtitle">Test Intelligent Routing and PII Masking Live</p>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-lg)' }}>
+        {/* Left Column - Input */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
+          <div className="card">
+            <div className="card-header"><span className="card-title">Prompt Configuration</span></div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div>
+                <label style={{ display: 'block', marginBottom: '4px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Routing Strategy</label>
+                <select 
+                  value={strategy} 
+                  onChange={e => setStrategy(e.target.value)}
+                  style={{ width: '100%', padding: '8px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', borderRadius: '4px', color: '#fff' }}
+                >
+                  <option value="direct">Direct (Bypass Routing)</option>
+                  <option value="cost-aware">Cost-Aware (Intent Classify -{'>'} Cheapest)</option>
+                  <option value="semantic">Semantic (Intent Classify -{'>'} Best)</option>
+                  <option value="cascading">Cascading (Start Cheap -{'>'} Escalate)</option>
+                  <option value="load-balanced">Load-Balanced (Round-Robin)</option>
+                </select>
+              </div>
+              
+              <div>
+                <label style={{ display: 'block', marginBottom: '4px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Target Model (if Direct / Fallback)</label>
+                <select 
+                  value={targetModel} 
+                  onChange={e => setTargetModel(e.target.value)}
+                  style={{ width: '100%', padding: '8px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', borderRadius: '4px', color: '#fff' }}
+                  disabled={strategy !== 'direct'}
+                >
+                  {models.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+              </div>
+              
+              <div>
+                <label style={{ display: 'block', marginBottom: '4px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>System Message</label>
+                <textarea 
+                  value={prompt} 
+                  onChange={e => setPrompt(e.target.value)}
+                  rows={6}
+                  style={{ width: '100%', padding: '12px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', borderRadius: '4px', color: '#fff', resize: 'vertical' }}
+                  placeholder="Enter your prompt here..."
+                />
+                <div style={{ fontSize: '0.7rem', color: 'var(--text-tertiary)', marginTop: '4px' }}>Try adding an email or credit card to test the PII Vault.</div>
+              </div>
+              
+              <button 
+                className="btn btn-primary" 
+                onClick={runTest} 
+                disabled={loading || !prompt.trim()}
+                style={{ alignSelf: 'flex-start', padding: '10px 24px' }}
+              >
+                {loading ? 'Executing...' : 'Run Request'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column - Output */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
+          <div className="card" style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+            <div className="card-header"><span className="card-title">Proxy Execution Response</span></div>
+            
+            {error && <div style={{ color: 'var(--accent-rose)', padding: '16px', background: 'rgba(244, 63, 94, 0.1)', borderRadius: '4px' }}>{error}</div>}
+            
+            {!response && !error && !loading && (
+              <div className="empty-state" style={{ flex: 1 }}>
+                <p className="empty-state-text">Output will appear here</p>
+              </div>
+            )}
+            
+            {loading && (
+              <div className="empty-state" style={{ flex: 1 }}>
+                <div className="live-dot" style={{ width: 12, height: 12 }} />
+              </div>
+            )}
+            
+            {response && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', flex: 1 }}>
+                {response.usage?.routing && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px', padding: '16px', background: 'var(--bg-glass)', borderRadius: '8px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Selected Model</span>
+                      <span style={{ fontWeight: 600, color: 'var(--accent-indigo)' }}>{response.usage.routing.model}</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Intent Logic</span>
+                      <span style={{ fontWeight: 600, color: 'var(--accent-emerald)' }}>{response.usage.routing.intent?.intent || 'None'}</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', textTransform: 'uppercase' }}>Wall Clock</span>
+                      <span style={{ fontWeight: 600, color: 'var(--accent-amber)' }}>{response._latency}ms</span>
+                    </div>
+                  </div>
+                )}
+                
+                {response.usage?.pii?.detected > 0 && (
+                  <div style={{ padding: '8px 12px', background: 'rgba(234, 179, 8, 0.1)', borderLeft: '3px solid var(--accent-amber)', color: '#fff', fontSize: '0.85rem' }}>
+                    <strong>⚠️ PII Masking Activated:</strong> {response.usage.pii.detected} fields vaulted before leaving edge.
+                  </div>
+                )}
+                
+                {response.usage?.cacheHit && (
+                  <div style={{ padding: '8px 12px', background: 'rgba(16, 185, 129, 0.1)', borderLeft: '3px solid var(--accent-emerald)', color: '#fff', fontSize: '0.85rem' }}>
+                    <strong>⚡ Cache Hit:</strong> Response served purely from {response.usage.cacheType} cache.
+                  </div>
+                )}
+
+                <div style={{ flex: 1, minHeight: 0 }}>
+                  <label style={{ display: 'block', marginBottom: '4px', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>LLM Response (Decrypted)</label>
+                  <pre style={{ 
+                    margin: 0, padding: '16px', background: 'var(--bg-primary)', 
+                    border: '1px solid var(--border-primary)', borderRadius: '4px', 
+                    color: '#e2e8f0', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                    fontFamily: 'var(--font-mono)', fontSize: '0.85rem', maxHeight: '300px', overflowY: 'auto'
+                  }}>
+                    {response.choices?.[0]?.message?.content || JSON.stringify(response)}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// LOGIN PAGE
+// ══════════════════════════════════════════════════════════════
+function LoginPage({ onLogin }) {
+  const [email, setEmail] = useState('admin@nexusbroker.corp');
+  const [password, setPassword] = useState('nexus_admin_2026');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+    setError('');
+    try {
+      const data = await apiFetch('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password })
+      });
+      onLogin(data.user, data.token);
+    } catch (err) {
+      setError(err.message || 'Login failed. Please check your credentials.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="login-screen">
+      <div className="login-card animate-slide-up">
+        <div className="login-logo">
+          <div className="sidebar-logo-icon" style={{ width: 48, height: 48, fontSize: '1.5rem' }}>⚡</div>
+          <h1 style={{ color: '#fff', fontSize: '1.8rem', margin: '16px 0 4px 0' }}>NexusBroker</h1>
+          <p style={{ color: 'var(--text-tertiary)', fontSize: '0.9rem' }}>Enterprise AI Gateway</p>
+        </div>
+        
+        <form onSubmit={handleSubmit} className="login-form">
+          <div className="form-group" style={{ marginBottom: 16 }}>
+            <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: 6 }}>Email Address</label>
+            <input 
+              type="email" 
+              value={email} 
+              onChange={e => setEmail(e.target.value)}
+              required
+              placeholder="name@company.com"
+              style={{ width: '100%', padding: '10px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', borderRadius: 6, color: '#fff' }}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 24 }}>
+            <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: 6 }}>Password</label>
+            <input 
+              type="password" 
+              value={password} 
+              onChange={e => setPassword(e.target.value)}
+              required
+              placeholder="••••••••"
+              style={{ width: '100%', padding: '10px', background: 'var(--bg-primary)', border: '1px solid var(--border-primary)', borderRadius: 6, color: '#fff' }}
+            />
+          </div>
+          
+          {error && <div className="login-error" style={{ color: 'var(--accent-rose)', background: 'rgba(244, 63, 94, 0.1)', padding: 10, borderRadius: 6, fontSize: '0.8rem', marginBottom: 16 }}>{error}</div>}
+          
+          <button type="submit" className="btn btn-primary login-btn" disabled={loading} style={{ width: '100%', padding: '12px', fontWeight: 600 }}>
+            {loading ? 'Authenticating...' : 'Sign In to Command Center'}
+          </button>
+        </form>
+        
+        <div className="login-footer" style={{ marginTop: 32, textAlign: 'center' }}>
+          <p style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>© 2026 NexusBroker Enterprise. All rights reserved.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// BILLING & SUBSCRIPTION PAGE
+// ══════════════════════════════════════════════════════════════
+function BillingPage() {
+  const [data, setData] = useState(null);
+  const [plans, setPlans] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [billingError, setBillingError] = useState('');
+
+  const loadBilling = async () => {
+    setLoading(true);
+    try {
+      const [billingData, billingPlans] = await Promise.all([
+        apiFetch('/api/billing'),
+        apiFetch('/api/billing/plans')
+      ]);
+      setData(billingData);
+      setPlans(billingPlans.plans || []);
+    } catch (err) {
+      console.error(err);
+      setBillingError('Unable to load billing data.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadBilling();
+  }, []);
+
+  const formatCost = (val) => {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(val || 0);
+  };
+
+  const changePlan = async (planKey) => {
+    setSaving(true);
+    setBillingError('');
+    try {
+      await apiFetch('/api/billing/plan', {
+        method: 'POST',
+        body: JSON.stringify({ plan: planKey }),
+      });
+      await loadBilling();
+    } catch (err) {
+      console.error(err);
+      setBillingError(err.message || 'Failed to update plan.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) return <div className="app-loader">Loading Subscription Status...</div>;
+  if (billingError && !data) return <div className="empty-state">{billingError}</div>;
+  if (!data) return <div className="empty-state">Unable to load billing data.</div>;
+
+  const { organization, currentUsage, planDetails } = data;
+  const usagePercent = Math.min((currentUsage / planDetails.limit) * 100, 100);
+
+  const planFeatureDefaults = {
+    free: ['5 USD budget cap', 'Evaluation usage', 'Community support'],
+    pro: ['500 USD budget cap', 'Team collaboration', 'Priority support'],
+    enterprise: ['10,000 USD budget cap', 'Dedicated onboarding', 'Compliance controls']
+  };
+
+  return (
+    <div className="animate-fade-in">
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Subscription & Billing</h2>
+          <p className="page-subtitle">Manage plan tiers, usage, and billing details for your organization.</p>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gap: 'var(--space-lg)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 'var(--space-lg)' }}>
+          <div className="card shadow-glow" style={{ border: '1px solid var(--border-accent)' }}>
+            <div className="card-header">
+              <span className="card-title">Current Billing Snapshot</span>
+            </div>
+            <div style={{ display: 'grid', gap: '18px', marginTop: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+                <div>
+                  <div className="stat-label">Active Plan</div>
+                  <div className="stat-value">{planDetails.name}</div>
+                </div>
+                <span className={`badge ${organization.plan === 'enterprise' ? 'badge-rose' : organization.plan === 'pro' ? 'badge-amber' : 'badge-slate'}`}>
+                  {organization.plan.toUpperCase()}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+                <div>
+                  <div className="stat-label">Current Spend</div>
+                  <div className="stat-value">{formatCost(currentUsage)}</div>
+                </div>
+                <div>
+                  <div className="stat-label">Plan Allowance</div>
+                  <div className="stat-value">{formatCost(planDetails.limit)}</div>
+                </div>
+              </div>
+
+              <div style={{ padding: 16, background: 'var(--bg-primary)', borderRadius: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', marginBottom: 8 }}>
+                  <span>Usage This Cycle</span>
+                  <strong>{usagePercent.toFixed(1)}%</strong>
+                </div>
+                <div style={{ height: 10, background: 'rgba(255,255,255,0.05)', borderRadius: 999, overflow: 'hidden' }}>
+                  <div style={{ width: `${usagePercent}%`, height: '100%', background: usagePercent > 90 ? 'var(--accent-rose)' : 'var(--accent-gradient)' }} />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gap: 8, padding: 16, background: 'var(--bg-glass)', borderRadius: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span className="stat-label">Billing Status</span>
+                  <span className="badge badge-emerald">Active</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span className="stat-label">Linked Account</span>
+                  <span style={{ color: 'var(--accent-cyan)' }}>{organization.stripe_customer_id || 'Not Linked'}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span className="stat-label">Organization</span>
+                  <span>{organization.name}</span>
+                </div>
+              </div>
+
+              <div>
+                <button className="btn btn-primary" style={{ width: '100%' }} disabled>
+                  Update Payment Method
+                </button>
+                <div style={{ marginTop: 8, fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Stripe integration is optional for enterprise billing flows.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-header"><span className="card-title">Recommended Actions</span></div>
+            <div style={{ marginTop: 16, display: 'grid', gap: 12 }}>
+              <div style={{ padding: 16, background: 'var(--bg-glass)', borderRadius: 12 }}>
+                <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>Need more budget?</div>
+                <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)' }}>
+                  Upgrade to Pro or Enterprise to expand your spending limit, unlock premium support, and enable dedicated compliance controls.
+                </p>
+              </div>
+
+              <div style={{ padding: 16, background: 'var(--bg-glass)', borderRadius: 12 }}>
+                <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>Manage Plan</div>
+                <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)' }}>
+                  Choose a plan below and click the action button to update your subscription instantly.
+                </p>
+              </div>
+
+              {billingError && (
+                <div style={{ padding: 12, background: 'rgba(244, 63, 94, 0.12)', color: 'var(--accent-rose)', borderRadius: 10 }}>
+                  {billingError}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-header"><span className="card-title">Available Plans</span></div>
+          <div style={{ display: 'grid', gap: '16px', marginTop: 16 }}>
+            {plans.map(plan => {
+              const isActive = organization.plan === plan.key;
+              return (
+                <div key={plan.key} style={{ padding: 20, borderRadius: 16, background: isActive ? 'rgba(59, 130, 246, 0.12)' : 'var(--bg-primary)', border: `1px solid ${isActive ? 'rgba(59, 130, 246, 0.4)' : 'var(--border-primary)'}` }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                    <div>
+                      <div style={{ fontSize: '1.05rem', fontWeight: 700 }}>{plan.name}</div>
+                      <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: 4 }}>{plan.description}</div>
+                    </div>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontSize: '1.6rem', fontWeight: 700 }}>{plan.priceUsd === 0 ? 'Free' : formatCost(plan.priceUsd)}</div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>/month</div>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: 16, display: 'grid', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                      <span>Budget Allowance</span>
+                      <strong>{formatCost(plan.limit)}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                      <span>Support Level</span>
+                      <strong>{plan.key === 'enterprise' ? 'Priority' : plan.key === 'pro' ? 'Standard' : 'Community'}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                      <span>Hot-Swap Routing</span>
+                      <strong>Included</strong>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 20, gap: 12 }}>
+                    <button
+                      className={`btn ${isActive ? 'btn-secondary' : 'btn-primary'}`}
+                      disabled={isActive || saving}
+                      onClick={() => changePlan(plan.key)}
+                      style={{ flex: 1 }}
+                    >
+                      {isActive ? 'Current Plan' : saving ? 'Updating...' : plan.key === 'free' ? 'Switch to Free' : `Switch to ${plan.name}`}
+                    </button>
+                    {isActive && <span className="badge badge-emerald">Active</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// AUDIT LOG PAGE
+// ══════════════════════════════════════════════════════════════
+function AuditLogPage() {
+  const [logs, setLogs] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    apiFetch('/api/audit-logs')
+      .then(data => setLogs(data.logs || []))
+      .finally(() => setLoading(false));
+  }, []);
+
+  if (loading) return <div className="app-loader">Retrieving Compliance Logs...</div>;
+
+  return (
+    <div className="animate-fade-in">
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">Enterprise Audit Log</h2>
+          <p className="page-subtitle">Verifiable trail of all administrative actions</p>
+        </div>
+      </div>
+
+      <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th style={{ padding: '16px', borderBottom: '1px solid var(--border-primary)', textAlign: 'left', fontSize: '0.85rem' }}>Timestamp</th>
+              <th style={{ padding: '16px', borderBottom: '1px solid var(--border-primary)', textAlign: 'left', fontSize: '0.85rem' }}>Action</th>
+              <th style={{ padding: '16px', borderBottom: '1px solid var(--border-primary)', textAlign: 'left', fontSize: '0.85rem' }}>User</th>
+              <th style={{ padding: '16px', borderBottom: '1px solid var(--border-primary)', textAlign: 'left', fontSize: '0.85rem' }}>Entity</th>
+              <th style={{ padding: '16px', borderBottom: '1px solid var(--border-primary)', textAlign: 'left', fontSize: '0.85rem' }}>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {logs.length === 0 ? (
+              <tr>
+                <td colSpan="5" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-tertiary)' }}>
+                  No audit events recorded yet.
+                </td>
+              </tr>
+            ) : logs.map(log => (
+              <tr key={log.id} style={{ borderBottom: '1px solid var(--border-primary)' }}>
+                <td style={{ padding: '16px', fontSize: '0.8rem', whiteSpace: 'nowrap' }}>{new Date(log.timestamp).toLocaleString()}</td>
+                <td style={{ padding: '16px' }}>
+                  <span className={`badge ${log.action.includes('CREATE') ? 'badge-emerald' : log.action.includes('DELETE') ? 'badge-rose' : 'badge-indigo'}`}>
+                    {log.action}
+                  </span>
+                </td>
+                <td style={{ padding: '16px', fontSize: '0.85rem' }}>{log.user_id}</td>
+                <td style={{ padding: '16px', fontSize: '0.85rem' }}>
+                  <span style={{ color: 'var(--text-tertiary)' }}>{log.entity_type}:</span> {log.entity_id}
+                </td>
+                <td style={{ padding: '16px', fontSize: '0.8rem', color: 'var(--text-secondary)', maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {log.metadata}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// SYSTEM SETTINGS PAGE
+// ══════════════════════════════════════════════════════════════
+function SettingsPage() {
+  const [settings, setSettings] = useState({
+    cache_enabled: true,
+    cache_ttl: 3600,
+    pii_masking: true,
+    semantic_threshold: 0.88,
+    openai_key: '',
+    anthropic_key: ''
+  });
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    apiFetch('/api/system/settings')
+      .then(data => setSettings(prev => ({ ...prev, ...data })))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const saveSettings = async () => {
+    setSaving(true);
+    try {
+      await apiFetch('/api/system/settings', {
+        method: 'POST',
+        body: JSON.stringify(settings)
+      });
+      alert('System configuration updated successfully!');
+    } catch (err) {
+      alert('Failed to save settings: ' + err.message);
+    }
+    setSaving(false);
+  };
+
+  if (loading) return <div className="app-loader">Loading System Configuration...</div>;
+
+  return (
+    <div className="animate-fade-in">
+      <div className="page-header">
+        <div>
+          <h2 className="page-title">General Settings</h2>
+          <p className="page-subtitle">Configure global platform behavior without touching environment files</p>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--space-lg)' }}>
+        {/* Intelligence Settings */}
+        <div className="card shadow-glow">
+          <div className="card-header"><span className="card-title">Intelligence & Optimization</span></div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 20, marginTop: 16 }}>
+            <SettingToggle 
+              label="Enable Multi-Tier Caching" 
+              desc="Live hotswap between Redis and Neural Semantic cache"
+              value={settings.cache_enabled} 
+              onChange={v => setSettings({ ...settings, cache_enabled: v })} 
+            />
+            <SettingInput 
+              label="Cache TTL (Seconds)" 
+              type="number" 
+              value={settings.cache_ttl} 
+              onChange={v => setSettings({ ...settings, cache_ttl: v })} 
+            />
+            <SettingInput 
+              label="Semantic Similarity Threshold" 
+              type="text" 
+              desc="0.80 to 0.99 (Lower is broader, higher is stricter)"
+              value={settings.semantic_threshold} 
+              onChange={v => setSettings({ ...settings, semantic_threshold: v })} 
+            />
+          </div>
+        </div>
+
+        {/* Security Settings */}
+        <div className="card">
+          <div className="card-header"><span className="card-title">Security & Privacy</span></div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 20, marginTop: 16 }}>
+            <SettingToggle 
+              label="PII Masking Engine" 
+              desc="Real-time detection and vaulting of sensitive data"
+              value={settings.pii_masking} 
+              onChange={v => setSettings({ ...settings, pii_masking: v })} 
+            />
+            <div style={{ marginTop: 20, padding: 12, background: 'var(--bg-glass)', borderRadius: 8, fontSize: '0.75rem', color: 'var(--text-tertiary)', border: '1px solid var(--border-primary)' }}>
+              🔒 Compliance: Changes to the PII engine are recorded in the immutable audit trail.
+            </div>
+          </div>
+        </div>
+
+        {/* Provider Keys (Secondary Override) */}
+        <div className="card full-width">
+          <div className="card-header">
+            <span className="card-title">Dynamic Provider Keys (Global Overrides)</span>
+          </div>
+          <p style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)', marginBottom: 20 }}>
+            Keys entered here override your server's .env file settings immediately and securely.
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 32 }}>
+            <SettingInput 
+              label="OpenAI API Key Override" 
+              type="password" 
+              value={settings.openai_key} 
+              onChange={v => setSettings({ ...settings, openai_key: v })} 
+            />
+            <SettingInput 
+              label="Anthropic API Key Override" 
+              type="password" 
+              value={settings.anthropic_key} 
+              onChange={v => setSettings({ ...settings, anthropic_key: v })} 
+            />
+          </div>
+        </div>
+      </div>
+
+      <div style={{ marginTop: 32, display: 'flex', justifyContent: 'flex-end', gap: 16 }}>
+        <button className="btn btn-primary" onClick={saveSettings} disabled={saving} style={{ padding: '12px 32px' }}>
+          {saving ? 'Applying System Changes...' : 'Save Configuration'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SettingToggle({ label, desc, value, onChange }) {
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div>
+        <div style={{ fontSize: '0.9rem', color: 'var(--text-primary)', fontWeight: 500 }}>{label}</div>
+        <div style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>{desc}</div>
+      </div>
+      <div 
+        onClick={() => onChange(!value)} 
+        style={{ 
+          width: 48, height: 24, borderRadius: 12, background: value ? 'var(--accent-emerald)' : 'var(--bg-glass)', 
+          cursor: 'pointer', position: 'relative', transition: 'all 0.2s', border: '1px solid var(--border-primary)'
+        }}
+      >
+        <div style={{ 
+          position: 'absolute', top: 2, left: value ? 26 : 2, width: 18, height: 18, 
+          borderRadius: '50%', background: '#fff', transition: 'all 0.2s' 
+        }} />
+      </div>
+    </div>
+  );
+}
+
+function SettingInput({ label, type, value, desc, onChange }) {
+  return (
+    <div>
+      <div style={{ fontSize: '0.9rem', color: 'var(--text-primary)', marginBottom: 4 }}>{label}</div>
+      {desc && <div style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', marginBottom: 8 }}>{desc}</div>}
+      <input 
+        type={type} 
+        value={value} 
+        onChange={e => onChange(e.target.value)} 
+        className="form-input"
+        style={{ width: '100%', padding: '10px 12px', background: 'var(--bg-glass)', border: '1px solid var(--border-primary)', borderRadius: 4, color: '#fff' }}
+      />
     </div>
   );
 }

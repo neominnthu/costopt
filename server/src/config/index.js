@@ -3,8 +3,8 @@
  * Centralized configuration with environment variable binding and validation.
  */
 import { config as dotenvConfig } from 'dotenv';
-import { fileURLToPath } from 'url';
-import { dirname, resolve } from 'path';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,12 +21,12 @@ function env(key, fallback = undefined) {
 
 function envInt(key, fallback) {
   const raw = env(key, String(fallback));
-  return parseInt(raw, 10);
+  return Number.parseInt(raw, 10);
 }
 
 function envFloat(key, fallback) {
   const raw = env(key, String(fallback));
-  return parseFloat(raw);
+  return Number.parseFloat(raw);
 }
 
 function envBool(key, fallback) {
@@ -40,6 +40,7 @@ const config = {
     host: env('HOST', '0.0.0.0'),
     env: env('NODE_ENV', 'development'),
     logLevel: env('LOG_LEVEL', 'info'),
+    jwtSecret: env('JWT_SECRET', 'nexus-broker-super-secret-key-replace-in-prod'),
   },
 
   admin: {
@@ -82,7 +83,7 @@ const config = {
   rateLimit: {
     globalTokensPerMinute: envInt('GLOBAL_TOKENS_PER_MINUTE', 1000000),
     defaultKeyTokensPerMinute: envInt('DEFAULT_KEY_TOKENS_PER_MINUTE', 100000),
-    defaultKeyDailyBudgetUsd: envFloat('DEFAULT_KEY_DAILY_BUDGET_USD', 50.0),
+    defaultKeyDailyBudgetUsd: envFloat('DEFAULT_KEY_DAILY_BUDGET_USD', 50),
   },
 
   security: {
@@ -94,6 +95,41 @@ const config = {
     enabled: envBool('PROMPT_COMPRESSION_ENABLED', true),
     thresholdTokens: envInt('COMPRESSION_THRESHOLD_TOKENS', 500),
   },
+
+  billing: {
+    stripeSecretKey: env('STRIPE_SECRET_KEY', ''),
+    stripeWebhookSecret: env('STRIPE_WEBHOOK_SECRET', ''),
+    meteredPriceId: env('STRIPE_METERED_PRICE_ID', 'price_default_metered'),
+    plans: {
+      free: { name: 'Starter', limit: 5 },
+      pro: { name: 'Pro', limit: 500 },
+      enterprise: { name: 'Enterprise', limit: 10000 }
+    }
+  }
 };
+
+/**
+ * Sync memory config with database settings
+ * Allows UI-driven changes without server restart
+ */
+export async function refreshConfig() {
+  try {
+    const { getAllSystemSettings } = await import('../core/database.js');
+    const dbSettings = getAllSystemSettings();
+    
+    if (dbSettings.cache_enabled !== undefined) config.cache.enabled = dbSettings.cache_enabled === true;
+    if (dbSettings.cache_ttl !== undefined) config.cache.ttlSeconds = Number.parseInt(dbSettings.cache_ttl, 10);
+    if (dbSettings.pii_masking !== undefined) config.security.piiMaskingEnabled = dbSettings.pii_masking === true;
+    if (dbSettings.semantic_threshold !== undefined) config.cache.semanticThreshold = Number.parseFloat(dbSettings.semantic_threshold);
+    
+    // Providers can be partially updated too
+    if (dbSettings.openai_key) config.providers.openai.apiKey = dbSettings.openai_key;
+    if (dbSettings.anthropic_key) config.providers.anthropic.apiKey = dbSettings.anthropic_key;
+    
+    console.log('✓ Config refreshed from database');
+  } catch (err) {
+    console.error('Failed to refresh config:', err.message);
+  }
+}
 
 export default config;

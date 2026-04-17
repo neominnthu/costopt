@@ -38,7 +38,7 @@ const TOKEN_BUCKET_SCRIPT = `
   end
 `;
 
-export async function checkRateLimit(apiKeyId, estimatedTokens, keyConfig) {
+export async function checkRateLimit(apiKeyId, estimatedTokens, keyConfig, orgId = 'org_default') {
   keyConfig = keyConfig || {};
   const redis = getRedis();
   
@@ -86,12 +86,12 @@ export async function checkRateLimit(apiKeyId, estimatedTokens, keyConfig) {
   }
 }
 
-export async function checkBudget(apiKeyId, estimatedCostUsd, keyConfig) {
+export async function checkBudget(apiKeyId, estimatedCostUsd, keyConfig, orgId = 'org_default') {
   keyConfig = keyConfig || {};
   // Still using sqlite for budget, but wrapped async
-  const budget = getBudgetStatus(apiKeyId);
-  const dailyLimit = keyConfig.max_daily_budget_usd || config.rateLimit.defaultKeyDailyBudgetUsd;
-  const monthlyLimit = keyConfig.max_monthly_budget_usd || (dailyLimit * 30);
+  const budget = getBudgetStatus(apiKeyId, orgId);
+  const dailyLimit = keyConfig.max_daily_budget_usd !== undefined ? keyConfig.max_daily_budget_usd : config.rateLimit.defaultKeyDailyBudgetUsd;
+  const monthlyLimit = keyConfig.max_monthly_budget_usd !== undefined ? keyConfig.max_monthly_budget_usd : (dailyLimit * 30);
 
   if (budget.daily.cost + estimatedCostUsd > dailyLimit) return { allowed: false, reason: 'Daily budget exhausted', type: 'budget' };
   if (budget.monthly.cost + estimatedCostUsd > monthlyLimit) return { allowed: false, reason: 'Monthly budget exhausted', type: 'budget' };

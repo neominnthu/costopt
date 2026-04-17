@@ -4,10 +4,11 @@
  */
 import config from '../config/index.js';
 import initSqlJs from 'sql.js';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
-import { fileURLToPath } from 'url';
-import { dirname, resolve } from 'path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
+import bcrypt from 'bcryptjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -36,14 +37,14 @@ function flushLogBuffer() {
       db.run(`
         INSERT INTO request_log (id, api_key_id, model, provider, routing_strategy, input_tokens, output_tokens, total_tokens, 
           input_cost_usd, output_cost_usd, total_cost_usd, latency_ms, cache_hit, cache_type, compressed, compression_ratio,
-          pii_detected, pii_fields_masked, status_code, error_message, user_agent, ip_address)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          intelligence_reasoning, pii_detected, pii_fields_masked, status_code, error_message, user_agent, ip_address)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         id, data.apiKeyId || null, data.model || 'unknown', data.provider || 'unknown', data.routingStrategy || 'direct', 
         data.inputTokens || 0, data.outputTokens || 0, (data.inputTokens || 0) + (data.outputTokens || 0), data.inputCostUsd || 0, 
         data.outputCostUsd || 0, data.totalCostUsd || 0, data.latencyMs || 0, data.cacheHit ? 1 : 0, data.cacheType || null, 
-        data.compressed ? 1 : 0, data.compressionRatio || 1.0, data.piiDetected ? 1 : 0, data.piiFieldsMasked || 0, 
-        data.statusCode || 200, data.errorMessage || null, data.userAgent || null, data.ipAddress || null,
+        data.compressed ? 1 : 0, data.compressionRatio || 1, data.intelligenceReasoning || null, data.piiDetected ? 1 : 0, 
+        data.piiFieldsMasked || 0, data.statusCode || 200, data.errorMessage || null, data.userAgent || null, data.ipAddress || null,
       ]);
 
       if (data.apiKeyId) {
@@ -162,8 +163,19 @@ export async function initDatabase() {
   db.run('PRAGMA foreign_keys = ON');
 
   db.run(`
+    CREATE TABLE IF NOT EXISTS organizations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      plan TEXT DEFAULT 'free',
+      stripe_customer_id TEXT,
+      created_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
+  db.run(`
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
       key_hash TEXT UNIQUE NOT NULL,
       name TEXT NOT NULL,
       team TEXT DEFAULT 'default',
@@ -181,6 +193,7 @@ export async function initDatabase() {
   db.run(`
     CREATE TABLE IF NOT EXISTS request_log (
       id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
       api_key_id TEXT,
       timestamp TEXT DEFAULT (datetime('now')),
       model TEXT NOT NULL,
@@ -197,6 +210,7 @@ export async function initDatabase() {
       cache_type TEXT,
       compressed INTEGER DEFAULT 0,
       compression_ratio REAL DEFAULT 1.0,
+      intelligence_reasoning TEXT,
       pii_detected INTEGER DEFAULT 0,
       pii_fields_masked INTEGER DEFAULT 0,
       status_code INTEGER DEFAULT 200,
@@ -209,12 +223,13 @@ export async function initDatabase() {
   db.run(`
     CREATE TABLE IF NOT EXISTS budget_usage (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      org_id TEXT NOT NULL,
       api_key_id TEXT NOT NULL,
       date TEXT NOT NULL,
       tokens_used INTEGER DEFAULT 0,
       cost_usd REAL DEFAULT 0.0,
       request_count INTEGER DEFAULT 0,
-      UNIQUE(api_key_id, date)
+      UNIQUE(org_id, api_key_id, date)
     )
   `);
 
@@ -227,6 +242,8 @@ export async function initDatabase() {
       response TEXT NOT NULL,
       input_tokens INTEGER DEFAULT 0,
       output_tokens INTEGER DEFAULT 0,
+      embedding TEXT,
+      embedding_model TEXT,
       created_at TEXT DEFAULT (datetime('now')),
       expires_at TEXT NOT NULL,
       hit_count INTEGER DEFAULT 0,
@@ -273,6 +290,39 @@ export async function initDatabase() {
     )
   `);
 
+  db.run(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT DEFAULT 'user',
+      created_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      user_id TEXT,
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT,
+      metadata TEXT,
+      ip_address TEXT,
+      timestamp TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
   // Create indexes (silently ignore if already exist)
   const indexes = [
     'CREATE INDEX IF NOT EXISTS idx_request_log_timestamp ON request_log(timestamp)',
@@ -286,6 +336,31 @@ export async function initDatabase() {
     try { db.run(idx); } catch { /* ignore */ }
   }
 
+  // Multi-tenant migration logic for existing DBs
+  try { db.run('ALTER TABLE api_keys ADD COLUMN org_id TEXT'); } catch {}
+  try { db.run('ALTER TABLE users ADD COLUMN org_id TEXT'); } catch {}
+  try { db.run('ALTER TABLE request_log ADD COLUMN org_id TEXT'); } catch {}
+  try { db.run('ALTER TABLE budget_usage ADD COLUMN org_id TEXT'); } catch {}
+  try { db.run('ALTER TABLE cache_entries ADD COLUMN embedding TEXT'); } catch {}
+  try { db.run('ALTER TABLE cache_entries ADD COLUMN embedding_model TEXT'); } catch {}
+  try { db.run('ALTER TABLE api_keys ADD COLUMN updated_at TEXT'); } catch {}
+
+  // Seed default Organization
+  const defaultOrgId = 'org_default';
+  const orgExists = get('SELECT id FROM organizations WHERE id = ?', [defaultOrgId]);
+  if (!orgExists) {
+    run('INSERT INTO organizations (id, name, plan) VALUES (?, ?, ?)', [defaultOrgId, 'Global Corporate Org', 'enterprise']);
+    console.log('[Database] Seeded default organization');
+  }
+
+  // Update orphaned records to default org
+  try {
+    run('UPDATE api_keys SET org_id = ? WHERE org_id IS NULL', [defaultOrgId]);
+    run('UPDATE users SET org_id = ? WHERE org_id IS NULL', [defaultOrgId]);
+    run('UPDATE request_log SET org_id = ? WHERE org_id IS NULL', [defaultOrgId]);
+    run('UPDATE budget_usage SET org_id = ? WHERE org_id IS NULL', [defaultOrgId]);
+  } catch {}
+
   // Seed default admin key if none exists
   const keyCount = get('SELECT COUNT(*) as count FROM api_keys');
   if (!keyCount || keyCount.count === 0) {
@@ -294,8 +369,8 @@ export async function initDatabase() {
       team: 'admin',
       tier: 'unlimited',
       maxTokensPerMinute: 999999999,
-      maxDailyBudgetUsd: 999999.0,
-      maxMonthlyBudgetUsd: 9999999.0,
+      maxDailyBudgetUsd: 999999,
+      maxMonthlyBudgetUsd: 9999999,
       allowedModels: '*',
     });
   }
@@ -319,6 +394,17 @@ export async function initDatabase() {
     }
   }
 
+  // Create default admin user if missing
+  const adminEmail = 'admin@nexusbroker.corp';
+  const adminUser = getUserByEmail(adminEmail);
+  if (!adminUser) {
+    const adminId = uuidv4();
+    const adminPass = 'nexus_admin_2026'; // Default password
+    const hashed = bcrypt.hashSync(adminPass, 10);
+    createUser(adminId, adminEmail, hashed, 'admin', defaultOrgId);
+    console.log(`[Database] Initialized default admin: ${adminEmail} / ${adminPass}`);
+  }
+
   saveToDisk();
   return db;
 }
@@ -336,7 +422,7 @@ export function getDb() {
 function hashKey(key) {
   let hash = 0;
   for (let i = 0; i < key.length; i++) {
-    const char = key.charCodeAt(i);
+    const char = key.codePointAt(i);
     hash = ((hash << 5) - hash) + char;
     hash = hash & hash;
   }
@@ -345,24 +431,25 @@ function hashKey(key) {
 
 export function createApiKey(opts = {}) {
   const id = uuidv4();
-  const rawKey = `nb-${uuidv4().replace(/-/g, '')}`;
+  const rawKey = `nb-${uuidv4().replaceAll('-', '')}`;
   const keyHash = hashKey(rawKey);
+  const orgId = opts.orgId || 'org_default';
 
   run(`
-    INSERT INTO api_keys (id, key_hash, name, team, tier, max_tokens_per_minute, max_daily_budget_usd, max_monthly_budget_usd, allowed_models)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO api_keys (id, org_id, key_hash, name, team, tier, max_tokens_per_minute, max_daily_budget_usd, max_monthly_budget_usd, allowed_models)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, [
-    id, keyHash,
+    id, orgId, keyHash,
     opts.name || 'Unnamed Key',
     opts.team || 'default',
     opts.tier || 'standard',
     opts.maxTokensPerMinute || 100000,
-    opts.maxDailyBudgetUsd || 50.0,
-    opts.maxMonthlyBudgetUsd || 1000.0,
+    opts.maxDailyBudgetUsd || 50,
+    opts.maxMonthlyBudgetUsd || 1000,
     opts.allowedModels || '*',
   ]);
 
-  return { id, rawKey, keyHash, name: opts.name };
+  return { id, rawKey, keyHash, name: opts.name, orgId };
 }
 
 export function validateApiKey(rawKey) {
@@ -370,27 +457,81 @@ export function validateApiKey(rawKey) {
   return get('SELECT * FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL', [keyHash]);
 }
 
-export function getAllApiKeys() {
-  return all('SELECT id, name, team, tier, created_at, revoked_at, max_tokens_per_minute, max_daily_budget_usd, max_monthly_budget_usd, allowed_models FROM api_keys ORDER BY created_at DESC');
+export function getAllApiKeys(orgId = null) {
+  const where = orgId ? 'WHERE org_id = ?' : '';
+  const params = orgId ? [orgId] : [];
+  return all(`SELECT id, name, team, tier, created_at, revoked_at, max_tokens_per_minute, max_daily_budget_usd, max_monthly_budget_usd, allowed_models FROM api_keys ${where} ORDER BY created_at DESC`, params);
 }
 
 export function revokeApiKey(id) {
   run("UPDATE api_keys SET revoked_at = datetime('now') WHERE id = ?", [id]);
 }
 
+export function updateApiKey(id, opts = {}) {
+  const updates = [];
+  const params = [];
+
+  if (opts.name !== undefined) {
+    updates.push('name = ?');
+    params.push(opts.name);
+  }
+  if (opts.team !== undefined) {
+    updates.push('team = ?');
+    params.push(opts.team);
+  }
+  if (opts.tier !== undefined) {
+    updates.push('tier = ?');
+    params.push(opts.tier);
+  }
+  if (opts.maxTokensPerMinute !== undefined) {
+    updates.push('max_tokens_per_minute = ?');
+    params.push(opts.maxTokensPerMinute);
+  }
+  if (opts.maxDailyBudgetUsd !== undefined) {
+    updates.push('max_daily_budget_usd = ?');
+    params.push(opts.maxDailyBudgetUsd);
+  }
+  if (opts.maxMonthlyBudgetUsd !== undefined) {
+    updates.push('max_monthly_budget_usd = ?');
+    params.push(opts.maxMonthlyBudgetUsd);
+  }
+  if (opts.allowedModels !== undefined) {
+    updates.push('allowed_models = ?');
+    params.push(opts.allowedModels);
+  }
+
+  if (updates.length === 0) return false;
+
+  params.push(id);
+  run(`UPDATE api_keys SET ${updates.join(', ')}, updated_at = datetime('now') WHERE id = ? AND revoked_at IS NULL`, params);
+  return true;
+}
+
 // ─── Request Logging ───
 
 export function logRequest(data) {
   const id = uuidv4();
-  logBuffer.push({ ...data, id });
+  // Ensure org_id is present, fallback to default if missing (should not happen in prod)
+  const entry = { 
+    ...data, 
+    id, 
+    org_id: data.org_id || 'org_default' 
+  };
+  logBuffer.push(entry);
   return id;
 }
 
 // ─── Analytics Queries ───
 
-export function getUsageStats(apiKeyId = null, days = 7) {
+export function getUsageStats(orgId = null, apiKeyId = null, days = 7) {
   const params = [];
   let whereClause = `WHERE timestamp >= datetime('now', '-${days} days')`;
+  
+  if (orgId) {
+    whereClause += ' AND org_id = ?';
+    params.push(orgId);
+  }
+  
   if (apiKeyId) {
     whereClause += ' AND api_key_id = ?';
     params.push(apiKeyId);
@@ -445,18 +586,18 @@ export function getUsageStats(apiKeyId = null, days = 7) {
   return { summary, byModel, byDay, byStrategy };
 }
 
-export function getBudgetStatus(apiKeyId) {
+export function getBudgetStatus(apiKeyId, orgId = 'org_default') {
   const today = new Date().toISOString().split('T')[0];
   const firstOfMonth = today.substring(0, 7) + '-01';
 
   const dailyUsage = get(
-    'SELECT COALESCE(SUM(cost_usd), 0) as cost, COALESCE(SUM(tokens_used), 0) as tokens FROM budget_usage WHERE api_key_id = ? AND date = ?',
-    [apiKeyId, today]
+    'SELECT COALESCE(SUM(cost_usd), 0) as cost, COALESCE(SUM(tokens_used), 0) as tokens FROM budget_usage WHERE api_key_id = ? AND org_id = ? AND date = ?',
+    [apiKeyId, orgId, today]
   ) || { cost: 0, tokens: 0 };
 
   const monthlyUsage = get(
-    'SELECT COALESCE(SUM(cost_usd), 0) as cost, COALESCE(SUM(tokens_used), 0) as tokens FROM budget_usage WHERE api_key_id = ? AND date >= ?',
-    [apiKeyId, firstOfMonth]
+    'SELECT COALESCE(SUM(cost_usd), 0) as cost, COALESCE(SUM(tokens_used), 0) as tokens FROM budget_usage WHERE api_key_id = ? AND org_id = ? AND date >= ?',
+    [apiKeyId, orgId, firstOfMonth]
   ) || { cost: 0, tokens: 0 };
 
   return { daily: dailyUsage, monthly: monthlyUsage };
@@ -491,13 +632,44 @@ export function saveProviderConfig(provider, apiKey, baseUrl, enabled = 1) {
   return true;
 }
 
-export function getRecentRequests(limit = 50) {
+// ─── Organization Operations ───
+
+export function getOrganization(id) {
+  return get('SELECT * FROM organizations WHERE id = ?', [id]);
+}
+
+export function updateOrganizationPlan(id, plan) {
+  run('UPDATE organizations SET plan = ? WHERE id = ?', [plan, id]);
+}
+
+// ─── User Operations ───
+
+export function getUserByEmail(email) {
+  return get('SELECT * FROM users WHERE email = ?', [email]);
+}
+
+export function getUserById(id) {
+  return get('SELECT id, email, role, created_at FROM users WHERE id = ?', [id]);
+}
+
+export function createUser(id, email, passwordHash, role = 'user', orgId = 'org_default') {
+  run(`
+    INSERT INTO users (id, org_id, email, password_hash, role)
+    VALUES (?, ?, ?, ?, ?)
+  `, [id, orgId, email, passwordHash, role]);
+  return { id, orgId, email, role };
+}
+
+export function getRecentRequests(orgId = null, limit = 50) {
+  const where = orgId ? 'WHERE org_id = ?' : '';
+  const params = orgId ? [orgId, limit] : [limit];
+  
   return all(`
     SELECT id, api_key_id, timestamp, model, provider, routing_strategy,
       input_tokens, output_tokens, total_cost_usd, latency_ms,
       cache_hit, cache_type, compressed, pii_detected, status_code
-    FROM request_log ORDER BY timestamp DESC LIMIT ?
-  `, [limit]);
+    FROM request_log ${where} ORDER BY timestamp DESC LIMIT ?
+  `, params);
 }
 
 // ─── Cache DB Operations ───
@@ -534,6 +706,50 @@ export function cleanExpiredCache() {
   run("DELETE FROM cache_entries WHERE expires_at <= datetime('now')");
 }
 
+export function logAuditEvent(data) {
+  const id = uuidv4();
+  run(`
+    INSERT INTO audit_log (id, org_id, user_id, action, entity_type, entity_id, metadata, ip_address)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    id, 
+    data.orgId || 'org_default', 
+    data.userId || 'system', 
+    data.action, 
+    data.entityType, 
+    data.entityId, 
+    JSON.stringify(data.metadata || {}), 
+    data.ipAddress
+  ]);
+  return id;
+}
+
+export function getAuditLogs(orgId, limit = 100) {
+  return all('SELECT * FROM audit_log WHERE org_id = ? ORDER BY timestamp DESC LIMIT ?', [orgId, limit]);
+}
+export function setSystemSetting(key, value) {
+  run('INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?, ?, datetime(\'now\'))', [key, JSON.stringify(value)]);
+}
+
+export function getSystemSetting(key, defaultValue = null) {
+  const row = get('SELECT value FROM system_settings WHERE key = ?', [key]);
+  if (!row) return defaultValue;
+  try {
+    return JSON.parse(row.value);
+  } catch {
+    return row.value;
+  }
+}
+
+export function getAllSystemSettings() {
+  const rows = all('SELECT * FROM system_settings');
+  const settings = {};
+  rows.forEach(r => {
+    try { settings[r.key] = JSON.parse(r.value); } catch { settings[r.key] = r.value; }
+  });
+  return settings;
+}
+
 export default {
   initDatabase,
   getDb,
@@ -548,10 +764,20 @@ export default {
   getProviderConfig,
   getAllProviderConfigs,
   saveProviderConfig,
+  getOrganization,
+  updateOrganizationPlan,
+  getUserByEmail,
+  getUserById,
+  createUser,
   getRecentRequests,
   getCacheEntry,
   setCacheEntry,
   incrementCacheHit,
   getCacheStats,
   cleanExpiredCache,
+  logAuditEvent,
+  getAuditLogs,
+  setSystemSetting,
+  getSystemSetting,
+  getAllSystemSettings,
 };

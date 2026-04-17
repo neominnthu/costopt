@@ -10,6 +10,7 @@ import { hashPrompt, countTokens } from '../core/tokenCounter.js';
 import config from '../config/index.js';
 import { getRedis } from '../core/redis.js';
 import { getCacheEntry, setCacheEntry, incrementCacheHit, getCacheStats } from '../core/database.js';
+import { generateEmbedding, cosineSimilarity } from '../core/embeddings.js';
 /**
  * Simple vector similarity cache using cosine similarity
  * Uses a bag-of-words approach for lightweight semantic matching
@@ -25,62 +26,18 @@ class SemanticCache {
   }
 
   /**
-   * Generate a simple TF vector for text
-   * (lightweight alternative to transformer embeddings)
-   */
-  _vectorize(text) {
-    const words = text.toLowerCase()
-      .replace(/[^\w\s]/g, '')
-      .split(/\s+/)
-      .filter(w => w.length > 2);
-
-    const freq = {};
-    for (const word of words) {
-      freq[word] = (freq[word] || 0) + 1;
-    }
-    return freq;
-  }
-
-  /**
-   * Cosine similarity between two sparse vectors
-   */
-  _cosineSimilarity(vecA, vecB) {
-    const allKeys = new Set([...Object.keys(vecA), ...Object.keys(vecB)]);
-    let dotProduct = 0;
-    let magA = 0;
-    let magB = 0;
-
-    for (const key of allKeys) {
-      const a = vecA[key] || 0;
-      const b = vecB[key] || 0;
-      dotProduct += a * b;
-      magA += a * a;
-      magB += b * b;
-    }
-
-    magA = Math.sqrt(magA);
-    magB = Math.sqrt(magB);
-
-    if (magA === 0 || magB === 0) return 0;
-    return dotProduct / (magA * magB);
-  }
-
-  /**
    * Search for a semantically similar cached response
    */
-  search(text, partition = 'global') {
-    const queryVec = this._vectorize(text);
+  async search(text, partition = 'global') {
+    const queryVec = await generateEmbedding(text);
     let bestMatch = null;
     let bestScore = 0;
 
     for (const entry of this.entries) {
-      // Enforce cache partitioning (prevent CacheAttack)
       if (entry.partition !== partition) continue;
-
-      // Check TTL
       if (entry.expiresAt < Date.now()) continue;
 
-      const score = this._cosineSimilarity(queryVec, entry.vector);
+      const score = cosineSimilarity(queryVec, entry.vector);
       if (score > bestScore && score >= this.threshold) {
         bestScore = score;
         bestMatch = entry;
@@ -100,21 +57,21 @@ class SemanticCache {
   /**
    * Store a response in the semantic cache
    */
-  store(text, response, model, partition = 'global', ttlMs = 3600000) {
+  async store(text, response, model, partition = 'global', ttlMs = 3600000) {
     // Evict oldest if at capacity
     if (this.entries.length >= this.maxSize) {
-      // Remove expired first
       this.entries = this.entries.filter(e => e.expiresAt > Date.now());
-      // If still full, remove least-hit entry
       if (this.entries.length >= this.maxSize) {
         this.entries.sort((a, b) => a.hitCount - b.hitCount);
         this.entries.shift();
       }
     }
 
+    const vector = await generateEmbedding(text);
+
     this.entries.push({
-      text: text.substring(0, 500), // Store truncated for display
-      vector: this._vectorize(text),
+      text: text.substring(0, 500), 
+      vector,
       response,
       model,
       partition,
@@ -171,7 +128,7 @@ export async function lookupCache(messages, model, apiKeyId = 'global') {
   }
 
   // Layer 2: Semantic similarity (partitioned by API key)
-  const semanticHit = semanticCache.search(promptText, apiKeyId);
+  const semanticHit = await semanticCache.search(promptText, apiKeyId);
   if (semanticHit) {
     return {
       type: 'semantic',
@@ -208,7 +165,7 @@ export async function storeInCache(messages, model, response, apiKeyId = 'global
   }
 
   // Store in semantic cache (partitioned)
-  semanticCache.store(promptText, response, model, apiKeyId, ttlMs);
+  await semanticCache.store(promptText, response, model, apiKeyId, ttlSec * 1000);
 }
 
 /**

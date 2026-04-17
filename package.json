@@ -9,7 +9,9 @@
     "dev:server": "cd server && node --watch src/index.js",
     "dev:dashboard": "cd dashboard && npx vite --port 3001",
     "build:dashboard": "cd dashboard && npx vite build",
+    "build": "npm run build:dashboard",
     "start": "cd server && node src/index.js",
+    "test": "cd server && npm test",
     "setup": "npm install && cd server && npm install && cd ../dashboard && npm install"
   },
   "devDependencies": {

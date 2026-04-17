@@ -59,6 +59,7 @@ export function registerProxyRoutes(app) {
       }
 
       const apiKeyId = apiKeyRecord?.id || 'anonymous';
+      const orgId = apiKeyRecord?.org_id || 'org_default';
       const body = request.body;
 
       if (!body?.model || !body?.messages) {
@@ -71,7 +72,7 @@ export function registerProxyRoutes(app) {
       const estimatedOutputTokens = body.max_tokens || Math.min(inputTokenEstimate * 2, 4096);
       const totalEstimatedTokens = inputTokenEstimate + estimatedOutputTokens;
 
-      const rateLimitResult = await checkRateLimit(apiKeyId, totalEstimatedTokens, apiKeyRecord);
+      const rateLimitResult = await checkRateLimit(apiKeyId, totalEstimatedTokens, apiKeyRecord, orgId);
       if (!rateLimitResult.allowed) {
         telemetry.recordRateLimitHit();
         reply.code(429);
@@ -87,7 +88,7 @@ export function registerProxyRoutes(app) {
 
       // ═══ STEP 3: Budget Check ═══
       const costEstimate = calculateCost(body.model, inputTokenEstimate, estimatedOutputTokens);
-      const budgetResult = await checkBudget(apiKeyId, costEstimate.totalCost, apiKeyRecord);
+      const budgetResult = await checkBudget(apiKeyId, costEstimate.totalCost, apiKeyRecord, orgId);
       if (!budgetResult.allowed) {
         telemetry.recordBudgetExceeded();
         reply.code(429);
@@ -191,7 +192,7 @@ export function registerProxyRoutes(app) {
       const actualModel = routingDecision.selectedModel;
       const actualProvider = getProviderForModel(actualModel);
 
-      // ═══ STEP 8: Provider Dispatch ═══
+      // ═══ STEP 9: Provider Request Composition ═══
       const providerRequest = {
         ...body,
         model: actualModel,
@@ -199,9 +200,13 @@ export function registerProxyRoutes(app) {
         _provider: actualProvider,
       };
 
-      // Handle streaming
-      if (body.stream) {
-        const result = await providerComplete(providerRequest);
+      // ═══ STEP 10: Provider Dispatch with Timeout & Abort Propagation ═══
+      const timeoutSignal = AbortSignal.timeout(60000);
+      const controller = new AbortController();
+      request.raw.on('close', () => controller.abort());
+      timeoutSignal.addEventListener('abort', () => controller.abort());
+
+      const result = await providerComplete(providerRequest, controller.signal);
 
         if (result.stream) {
           reply.raw.writeHead(200, {
@@ -279,6 +284,7 @@ export function registerProxyRoutes(app) {
             cacheHit: false,
             compressed: !!compressionStats,
             compressionRatio: compressionStats?.ratio || 1.0,
+            intelligenceReasoning: routingDecision?.reasoning || null,
             piiDetected,
             piiFieldsMasked,
             statusCode: 200,
@@ -301,10 +307,7 @@ export function registerProxyRoutes(app) {
 
           return; // Already sent via raw stream
         }
-      }
 
-      // Non-streaming response
-      const result = await providerComplete(providerRequest);
       const latency = Date.now() - startTime;
 
       // Token counting from response
@@ -340,6 +343,7 @@ export function registerProxyRoutes(app) {
 
       // Log request
       logRequest({
+        orgId,
         apiKeyId,
         model: actualModel,
         provider: actualProvider,
@@ -353,6 +357,7 @@ export function registerProxyRoutes(app) {
         cacheHit: false,
         compressed: !!compressionStats,
         compressionRatio: compressionStats?.ratio || 1.0,
+        intelligenceReasoning: routingDecision?.reasoning || null,
         piiDetected,
         piiFieldsMasked,
         statusCode: 200,
@@ -361,6 +366,7 @@ export function registerProxyRoutes(app) {
       });
 
       telemetry.recordRequest({
+        orgId,
         model: actualModel,
         provider: actualProvider,
         totalTokens: actualInputTokens + outputTokens,
@@ -388,6 +394,7 @@ export function registerProxyRoutes(app) {
       );
 
       logRequest({
+        orgId,
         apiKeyId: apiKeyRecord?.id || 'anonymous',
         model: request.body?.model || 'unknown',
         provider: error._meta?.provider || 'unknown',
